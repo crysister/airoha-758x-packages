@@ -2640,6 +2640,8 @@ static void npu_remove(struct platform_device *pdev)
 
 static const struct of_device_id npu_of_match[] = {
 	{ .compatible = "airoha,an7581-npu", .data = &npu_info_7581 },
+	{ .compatible = "airoha,en7581-npu", .data = &npu_info_7581 },
+	{ .compatible = "airoha,an7583-npu", .data = &npu_info_7583 },
 	{ .compatible = "airoha,en7583-npu", .data = &npu_info_7583 },
 	{ .compatible = "airoha,en7552-npu", .data = &npu_info_7552 },
 	{ .compatible = "airoha,an7552-npu", .data = &npu_info_7552 },

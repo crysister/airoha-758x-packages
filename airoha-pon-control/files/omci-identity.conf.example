@@ -6,6 +6,11 @@
 # serial_hex=0011223344556677
 # loid=user@isp
 # password=your-password
+# auth_mode=loid
+#   loid          -- OMCI LOID+password authentication
+#   password      -- PLOAM password / Registration-ID authentication
+#   loidpassword  -- dual-factor: OMCI LOID + password as PLOAM password /
+#                    Registration-ID (both loid and password are required)
 # reg_id=0
 # equipment_id=AIROHA-OPEN-ONU
 # version=1.0.0

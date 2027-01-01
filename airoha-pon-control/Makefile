@@ -12,18 +12,12 @@ PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=Airoha Open SoC Enablement Team <airoha-open-soc@example.invalid>
 PKG_BUILD_PARALLEL:=1
 PKG_FLAGS:=nonshared
-PKG_BUILD_DEPENDS:=airoha-soc-specs
+PKG_BUILD_DEPENDS:=airoha-soc-specs libstd-rust
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 
-# The target is the ARM64 Airoha SoC family (AN7581/AN7583/AN7552).  The
-# OpenWrt Rust toolchain is expected to provide this musl target.
-RUST_TARGET:=aarch64-unknown-linux-musl
-# Host cargo with the aarch64-unknown-linux-musl std target installed.
-# Override on the make command line when cargo is not on PATH.
-RUST_CARGO?=cargo
-
 include $(INCLUDE_DIR)/package.mk
+include $(INCLUDE_DIR)/rust-package.mk
 
 define Package/airoha-common
   SECTION:=net
@@ -40,7 +34,7 @@ define Package/airoha-omcid
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Airoha G.988 OMCI daemon and utility
-  DEPENDS:=@TARGET_airoha +procd +airoha-common
+  DEPENDS:=@TARGET_airoha +procd +airoha-common +libstd-rust
 endef
 
 define Package/airoha-omcid/description
@@ -94,10 +88,7 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	( cd $(PKG_BUILD_DIR)/airoha-omcid && \
-		CARGO_TARGET_DIR=$(PKG_BUILD_DIR)/cargo-target \
-		CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$(TARGET_CC)" \
-		$(RUST_CARGO) build --release --locked --offline --target $(RUST_TARGET) )
+	$(call Build/Compile/Cargo,airoha-omcid)
 	$(TARGET_CC) $(TARGET_CFLAGS) -std=c11 -Wall -Wextra \
 		-I$(PKG_BUILD_DIR)/common \
 		-I$(STAGING_DIR)/usr/include/airoha-soc \
@@ -134,7 +125,7 @@ endef
 
 define Package/airoha-omcid/install
 	$(INSTALL_DIR) $(1)/usr/sbin
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/cargo-target/$(RUST_TARGET)/release/airoha-omcid \
+	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/airoha-omcid \
 		$(1)/usr/sbin/airoha-omcid
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/files/airoha-omcid.init $(1)/etc/init.d/airoha-omcid

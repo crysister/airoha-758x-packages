@@ -267,13 +267,14 @@ int xpon_xg_write_tcont_unlocked(struct airoha_xpon_dev *p, u32 ch,
 	      ((ch & 0x1fU) << XPON_XG_TCONT_INDEX_SHIFT) |
 	      XPON_XG_TCONT_CMD;
 	writel(val, cfg);
-	ret = readl_poll_timeout(sts, val,
-				 (val & XPON_XG_TCONT_STS_DONE) &&
-				 (!!(val & XPON_XG_TCONT_STS_VLD) == !!valid) &&
-				 (!valid ||
-				  ((val & XPON_XG_TCONT_ID_MASK) ==
-				   (alloc_id & XPON_XG_TCONT_ID_MASK))),
-				 10, XPON_TABLE_CMD_TIMEOUT_US);
+	/* Same table port as the GEM write: pbs05 waits only for CMD_DONE. */
+	ret = readl_poll_timeout_atomic(sts, val,
+				 (val & XPON_XG_TCONT_STS_DONE),
+				 1, 3000);
+	if (ret)
+		dev_warn_ratelimited(p->dev,
+			"XG T-CONT table write timeout: ch=%u alloc=%u valid=%u cfg=0x%08x sts=0x%08x\n",
+			ch, alloc_id, valid, readl(cfg), readl(sts));
 	return ret;
 }
 
@@ -292,10 +293,21 @@ int xpon_xg_write_gem_unlocked(struct airoha_xpon_dev *p, u16 gem_id,
 	      (unicast ? XPON_XG_GEM_TYPE : 0) |
 	      XPON_XG_GEM_CMD;
 	writel(val, cfg);
-	ret = readl_poll_timeout(sts, val,
-				 (val & XPON_XG_GEM_STS_DONE) &&
-				 (!!(val & XPON_XG_GEM_STS_VLD) == !!valid),
-				 10, XPON_TABLE_CMD_TIMEOUT_US);
+	/*
+	 * pbs05 waits only for the table-port CMD_DONE (BIT31). We used to also
+	 * require STS BIT0 (GEM_STS_VLD) to mirror the request's valid bit, but
+	 * on AN7581 the hardware completes the write (sts=0x80000006, BIT31 set)
+	 * without ever raising BIT0 -- so the extra check made every successful
+	 * GEM install look like a -ETIMEDOUT and the ONU never left O3. Match
+	 * pbs05: CMD_DONE is the single completion criterion.
+	 */
+	ret = readl_poll_timeout_atomic(sts, val,
+				 (val & XPON_XG_GEM_STS_DONE),
+				 1, 3000);
+	if (ret)
+		dev_warn_ratelimited(p->dev,
+			"XG GEM table write timeout: gem=%u valid=%u cfg=0x%08x sts=0x%08x\n",
+			gem_id, valid, readl(cfg), readl(sts));
 	return ret;
 }
 
@@ -349,24 +361,80 @@ int xpon_gem_tbl_init_unlocked(struct airoha_xpon_dev *p)
 	}
 }
 
+/*
+ * Canonical hardware T-CONT slot for an Alloc-ID.  The XG/GPON T-CONT
+ * table resolves BWmap grants by Alloc-ID, so when several software
+ * slots share one Alloc-ID (a T-CONT profile carrying multiple GEM
+ * ports) the hardware entry must exist exactly once: the lowest-indexed
+ * slot owning the Alloc-ID is canonical and every sibling slot
+ * transmits through it.  Without this convergence the OLT grant
+ * resolves to the last-written table entry while descriptors keep
+ * steering to their own slot's queue and the traffic never bursts.
+ */
+static u8 xpon_tcont_canon_locked(struct airoha_xpon_dev *p, u32 ch,
+				  u16 alloc_id)
+{
+	u32 i;
+
+	for (i = 0; i < 32; i++) {
+		if (i != ch && !READ_ONCE(p->tconts[i].valid))
+			continue;
+		if (READ_ONCE(p->tconts[i].alloc_id) == alloc_id)
+			return (u8)i;
+	}
+	return (u8)ch;
+}
+
+/*
+ * QDMA queue / PPE fence index of a slot.  Sibling slots share the
+ * canonical slot's queues, so the fence must target what the traffic
+ * actually rides.
+ */
+static u8 xpon_tcont_queue_ch_locked(struct airoha_xpon_dev *p, u32 ch)
+{
+	u8 hw = READ_ONCE(p->tconts[ch].hw_ch);
+
+	return hw ? hw : (u8)ch;
+}
+
 int xpon_tcont_hw_write_unlocked(struct airoha_xpon_dev *p, u32 ch,
 				 u16 alloc_id, u16 gem, bool valid)
 {
+	bool itu = p->mode == AIROHA_PON_GPON ||
+		   p->mode == AIROHA_PON_XGPON ||
+		   p->mode == AIROHA_PON_XGSPON;
+	u8 hw_ch = (u8)ch;
 	int ret;
+
+	if (ch < 32) {
+		if (itu && alloc_id != 0 && valid)
+			hw_ch = xpon_tcont_canon_locked(p, ch, alloc_id);
+		p->tconts[ch].hw_ch = hw_ch;
+	}
 
 	switch (p->mode) {
 	case AIROHA_PON_GPON:
 		if (ch >= 32)
 			return -EINVAL;
-		ret = xpon_gpon_write_tcont(p, ch, alloc_id, valid);
-		if (ret)
-			return ret;
+		/*
+		 * A sibling slot (hw_ch != ch) rides the canonical slot's
+		 * T-CONT entry; only a canonical write or the invalidation
+		 * of a retired slot (hw_ch == ch) touches the table.
+		 */
+		if (hw_ch == ch || !valid) {
+			ret = xpon_gpon_write_tcont(p, hw_ch, alloc_id, valid);
+			if (ret)
+				return ret;
+		}
 		return gem ? xpon_gpon_write_gem_unlocked(p, gem, valid, false) : 0;
 	case AIROHA_PON_XGPON:
 	case AIROHA_PON_XGSPON:
-		ret = xpon_xg_write_tcont_unlocked(p, ch, alloc_id, valid);
-		if (ret)
-			return ret;
+		if (hw_ch == ch || !valid) {
+			ret = xpon_xg_write_tcont_unlocked(p, hw_ch, alloc_id,
+							   valid);
+			if (ret)
+				return ret;
+		}
 		return gem ? xpon_xg_write_gem_unlocked(p, gem, valid, true) : 0;
 	case AIROHA_PON_EPON_1G:
 	case AIROHA_PON_10GEPON_ASY:
@@ -390,6 +458,7 @@ int xpon_tcont_retire_unlocked(struct airoha_xpon_dev *p, u8 ch, bool remove)
 {
 	struct airoha_xpon_tcont saved;
 	u32 alloc_id, evicted = 0;
+	u8 qch;
 	bool was_valid;
 	int ret, ret2;
 
@@ -398,27 +467,28 @@ int xpon_tcont_retire_unlocked(struct airoha_xpon_dev *p, u8 ch, bool remove)
 	saved = p->tconts[ch];
 	was_valid = saved.valid;
 	alloc_id = saved.alloc_id ? saved.alloc_id : saved.gem_or_llid;
+	qch = xpon_tcont_queue_ch_locked(p, ch);
 
 	/* Step 1: software fence. */
 	WRITE_ONCE(p->tconts[ch].valid, 0);
 	smp_wmb();
 
 	/* Step 2: close the channel queues in QDMA1. */
-	ret = xpon_qdma1_set_closed(p, ch, true);
+	ret = xpon_qdma1_set_closed(p, qch, true);
 	if (ret) {
-		xpon_qdma1_set_closed(p, ch, false);
+		xpon_qdma1_set_closed(p, qch, false);
 		goto restore_fence;
 	}
 
 	/* Step 3: evict PPE1/PPE2 entries bound to this channel. */
 	if (was_valid) {
-		ret = xpon_ppe_evict_once(ch, &evicted);
+		ret = xpon_ppe_evict_once(qch, &evicted);
 		if (ret)
 			goto restore_queues;
 	}
 
 	/* Step 4: bounded in-flight drain wait (<= 5 ms). */
-	xpon_qdma1_wait_drain(p, ch);
+	xpon_qdma1_wait_drain(p, qch);
 
 	/* Step 5: stop MBI/MPI TX; tolerate idle/unlinked stop-done timeout (X3). */
 	ret = xpon_mac_tx_stop_unlocked(p);
@@ -445,6 +515,36 @@ int xpon_tcont_retire_unlocked(struct airoha_xpon_dev *p, u8 ch, bool remove)
 			goto rollback_hw;
 	}
 
+	/*
+	 * Promotion: when the retired slot owned the canonical hardware
+	 * entry (saved.hw_ch == ch), hand it to the lowest-indexed
+	 * surviving sibling while the MAC is still stopped -- hw_write
+	 * re-canonicalises and rewrites the T-CONT entry for the
+	 * successor.  A plain sibling retirement (saved.hw_ch != ch) owns
+	 * no entry, so promoting here would duplicate the Alloc-ID.
+	 */
+	if (remove && alloc_id != 0 && saved.hw_ch == ch) {
+		u32 s;
+		int succ = -1;
+
+		for (s = 0; s < 32; s++) {
+			if (s != ch && READ_ONCE(p->tconts[s].valid) &&
+			    READ_ONCE(p->tconts[s].alloc_id) == alloc_id) {
+				succ = (int)s;
+				break;
+			}
+		}
+		if (succ >= 0) {
+			ret2 = xpon_tcont_hw_write_unlocked(
+				p, succ, alloc_id,
+				READ_ONCE(p->tconts[succ].gem_or_llid), true);
+			if (ret2)
+				dev_warn(p->dev,
+					 "T-CONT %u promotion of slot %u failed (%d)\n",
+					 succ, ch, ret2);
+		}
+	}
+
 	if (remove) {
 		if (saved.from_dt) {
 			p->tconts[ch].valid = 0;
@@ -455,7 +555,7 @@ int xpon_tcont_retire_unlocked(struct airoha_xpon_dev *p, u8 ch, bool remove)
 
 	/* Step 7: release the MAC stop and reopen the queues. */
 	xpon_mac_tx_clear_stop_unlocked(p);
-	ret = xpon_qdma1_set_closed(p, ch, false);
+	ret = xpon_qdma1_set_closed(p, qch, false);
 	if (ret)
 		return ret;
 	if (!remove)
@@ -476,7 +576,7 @@ rollback_hw:
 	xpon_mac_tx_clear_stop_unlocked(p);
 	/* fall through to reopen */
 restore_queues:
-	ret2 = xpon_qdma1_set_closed(p, ch, false);
+	ret2 = xpon_qdma1_set_closed(p, qch, false);
 	if (ret2)
 		dev_warn(p->dev, "T-CONT %u queue reopen failed (%d)\n", ch, ret2);
 restore_fence:
@@ -503,14 +603,17 @@ int xpon_drain_begin_unlocked(struct airoha_xpon_dev *p, u32 *active_mask)
 	for (ch = 0; ch < 32; ch++) {
 		if (!(mask & BIT(ch)))
 			continue;
-		ret = xpon_qdma1_set_closed(p, (u8)ch, true);
+		ret = xpon_qdma1_set_closed(p,
+					    xpon_tcont_queue_ch_locked(p, ch),
+					    true);
 		if (ret)
 			goto restore;
 	}
 	for (ch = 0; ch < 32; ch++) {
 		if (!(mask & BIT(ch)))
 			continue;
-		ret = xpon_ppe_evict_once((u8)ch, NULL);
+		ret = xpon_ppe_evict_once(
+			xpon_tcont_queue_ch_locked(p, ch), NULL);
 		if (ret)
 			goto restore;
 	}
@@ -529,7 +632,9 @@ restore:
 	for (ch = 0; ch < 32; ch++) {
 		if (!(mask & BIT(ch)))
 			continue;
-		xpon_qdma1_set_closed(p, (u8)ch, false);
+		xpon_qdma1_set_closed(p,
+				      xpon_tcont_queue_ch_locked(p, ch),
+				      false);
 		WRITE_ONCE(p->tconts[ch].valid, 1);
 	}
 	smp_wmb();
@@ -545,7 +650,9 @@ int xpon_drain_finish_unlocked(struct airoha_xpon_dev *p, u32 active_mask)
 	for (ch = 0; ch < 32; ch++) {
 		if (!(active_mask & BIT(ch)))
 			continue;
-		ret = xpon_qdma1_set_closed(p, (u8)ch, false);
+		ret = xpon_qdma1_set_closed(p,
+					    xpon_tcont_queue_ch_locked(p, ch),
+					    false);
 		if (ret) {
 			failed = true;
 			dev_warn(p->dev,

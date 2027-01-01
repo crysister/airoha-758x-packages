@@ -380,16 +380,17 @@ impl OmciMessage {
         Self::request(MT_MIB_UPLOAD, tci, class, instance, Vec::new())
     }
 
-    pub fn mib_upload_response(
-        class: u16,
-        instance: u16,
-        tci: u16,
-        result: u8,
-        commands: u16,
-    ) -> Self {
-        let mut content = vec![result & 0x0f];
-        content.extend_from_slice(&commands.to_be_bytes());
-        Self::response(MT_MIB_UPLOAD, tci, class, instance, content)
+    /// G.988 9.1.1: the baseline MIB Upload response carries only the
+    /// 16-bit command count at content[0..2] -- there is no result octet.
+    /// A leading result byte shifts the count and makes the OLT read 0.
+    pub fn mib_upload_response(class: u16, instance: u16, tci: u16, commands: u16) -> Self {
+        Self::response(
+            MT_MIB_UPLOAD,
+            tci,
+            class,
+            instance,
+            commands.to_be_bytes().to_vec(),
+        )
     }
 
     pub fn mib_upload_next(class: u16, instance: u16, tci: u16, sequence: u16) -> Self {

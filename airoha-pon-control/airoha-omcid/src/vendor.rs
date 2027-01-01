@@ -153,10 +153,14 @@ pub struct VendorProfile {
 impl VendorProfile {
     /// Instance-id helper following the profile's naming/ID style.  Standard
     /// ONU-created containers use sequential ids from the profile seed;
-    /// T-CONTs use the dense slot/port form 0x00bb described by G.988.
+    /// T-CONTs use the 0x8000+ordinal numbering that OLTs reference on the
+    /// wire: the GEM interworking CTP (ME 268) attr 2 points at 0x8000+n and
+    /// the OLT's Alloc-ID Set lands on that instance.  The dense G.988
+    /// 0x00bb form made every Set miss the scaffold (UNKNOWN_INSTANCE), so
+    /// no Alloc-ID ever reached the MIB and resolve found no data paths.
     pub fn instance_id(&self, kind: MeKind, ordinal: u16) -> u16 {
         match kind {
-            MeKind::TCont => ordinal & 0x00ff,
+            MeKind::TCont => 0x8000u16.wrapping_add(ordinal),
             MeKind::OnuG | MeKind::Onu2G | MeKind::AniG => 0,
             _ => self.me_id_seed.wrapping_add(ordinal),
         }
@@ -564,7 +568,7 @@ mod tests {
         assert_eq!(ZTE_PROFILE.me_name(329), "Virtual Ethernet Interface Point");
         assert_eq!(HUAWEI_PROFILE.instance_id(MeKind::Veip, 0), 1);
         assert_eq!(ZTE_PROFILE.instance_id(MeKind::Veip, 0), 0x0100);
-        assert_eq!(ZTE_PROFILE.instance_id(MeKind::TCont, 0x0105), 5);
+        assert_eq!(ZTE_PROFILE.instance_id(MeKind::TCont, 2), 0x8002);
         assert_eq!(select_profile(None, Some("HWTC")).default_vlan_tpid, 0x8100);
         assert_eq!(select_profile(None, Some("ZTEG")).default_vlan_tpid, 0x88a8);
     }

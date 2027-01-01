@@ -153,7 +153,7 @@ enable `NETLINK_EXT_ACK` for the text).
 | `SET_MODE` | `MODE` u32 0..6 | `MODE` |
 | `SET_AUTH` | `LOID`, `PASSWORD`, `SERIAL_NUMBER` (8B), `REG_ID`, `VENDOR` (any subset) | `AUTH_VALID` |
 | `GET_AUTH` | — | `LOID`, `PASSWORD`, `SERIAL_NUMBER`, `REG_ID`, `VENDOR`, `AUTH_VALID` |
-| `GET_TCONTS` | — | 32 repeated groups in channel order: `TCONT`, `GEM_OR_LLID`, `OUTER_VID`, `TCONT_VALID` |
+| `GET_TCONTS` | — | 32 repeated groups in channel order: `TCONT`, `ALLOC_ID`, `GEM_OR_LLID`, `OUTER_VID`, `TCONT_VALID` |
 | `GET_STATS` | — | `LINE_STATE`, `TX_PACKETS`, `TX_BYTES`, `RX_PACKETS`, `RX_BYTES` (u64) |
 | `SET_TX_DISABLE` | `TX_DISABLE` u8 | `TX_DISABLE` |
 | `GET_BOSA` | — | `BOSA_VENDOR`, `TEMPERATURE_MC` s32, `VOLTAGE_MV`, `BIAS_UA`, `TX_POWER_UW`, `RX_POWER_UW`, `TX_DISABLE` |

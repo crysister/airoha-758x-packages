@@ -463,6 +463,7 @@ function norm_tconts(data) {
 		if (type(r) != 'object' || r == null) continue;
 		push(out, {
 			tcont: as_int(pick(r, ['tcont', 'tcont_id', 'id', 'channel'])),
+			alloc: as_int(pick(r, ['alloc_id', 'alloc'])),
 			gem: as_int(pick(r, ['gem_or_llid', 'gem', 'gem_id', 'gemport', 'llid'])),
 			vid: as_int(pick(r, ['outer_vid', 'vid', 'vlan', 'ani_vid'])),
 			valid: as_bool(pick(r, ['valid', 'tcont_valid', 'enabled', 'active'])),

@@ -23,7 +23,7 @@ use crate::me::{
     CLASS_UNI_G, CLASS_VEIP, CLASS_VENDOR_350, CLASS_VENDOR_CUC_EXT_351,
     CLASS_VLAN_TAGGING_FILTER,
 };
-use crate::netlink::{open_event_client, wait_readable_fd, Attr, NetlinkClient};
+use crate::netlink::{open_event_client, wait_readable_fd, Attr, AttrList, NetlinkClient};
 use crate::omci::{
     mask_bit, OmciMessage, EXTENDED_MAX_CONTENT, MT_CREATE, MT_DELETE, MT_GET, MT_GET_ALL_ALARMS,
     MT_GET_CURRENT_DATA, MT_GET_NEXT, MT_MIB_RESET, MT_MIB_UPLOAD, MT_MIB_UPLOAD_NEXT, MT_SET,
@@ -105,6 +105,158 @@ pub struct KernelTcontEntry {
     pub gem_or_llid: u16,
     pub outer_vid: u16,
     pub valid: bool,
+    /// Per-slot TX/RX counters reported by the kernel (zero on kernels that
+    /// predate per-slot accounting).
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+}
+
+/// A kernel T-CONT channel assignment planned for one unicast data path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChannelPlan {
+    path: ResolvedDataPath,
+    channel: u32,
+    /// True when the path's matched kernel channel was already claimed by an
+    /// earlier path (same alloc_id) and the path moved to a free channel.
+    moved: bool,
+}
+
+/// Lowest free channel slot: >= 1, not claimed by an earlier path in this
+/// reconcile pass, and not an already-valid kernel slot.
+fn free_kernel_channel(kernel_tconts: &[KernelTcontEntry], claimed: &BTreeSet<u32>) -> Option<u32> {
+    for ch in 1..=31u32 {
+        if claimed.contains(&ch) {
+            continue;
+        }
+        if kernel_tconts.iter().any(|t| t.channel == ch && t.valid) {
+            continue;
+        }
+        return Some(ch);
+    }
+    None
+}
+
+/// Plan kernel T-CONT channel assignments for the resolved data paths.
+///
+/// Match rule: the PLOAM-assigned channel whose alloc_id equals the path's
+/// T-CONT allocation.  Nokia-style provisioning maps several GEM port
+/// network CTPs onto ONE T-CONT, so multiple paths can match the same
+/// kernel channel; without intervention every SET_TCONT would overwrite the
+/// previous one and only the last GEM port would survive in the hardware
+/// table.  Each extra path sharing a claimed channel moves to the lowest
+/// free invalid channel, where SET_TCONT writes an independent T-CONT + GEM
+/// table slot.  Paths already in sync are skipped but still claim their
+/// channel.  `any_deferred` is true when a path had no channel yet (XG(S)-PON
+/// waiting for Assign_Alloc-ID) or its alloc_id is still zero.
+fn plan_kernel_channels(
+    paths: &[ResolvedDataPath],
+    kernel_tconts: &[KernelTcontEntry],
+    is_xg: bool,
+) -> (Vec<ChannelPlan>, bool) {
+    let mut plans = Vec::new();
+    let mut claimed = BTreeSet::new();
+    let mut any_deferred = false;
+    let mut next_gpon_ch = 1u32;
+    for path in paths {
+        if path.multicast {
+            continue;
+        }
+        if path.alloc_id == 0 {
+            any_deferred = true;
+            continue;
+        }
+        // Match PLOAM-assigned T-CONT channel (1..31) by alloc_id; on XG(S)-PON
+        // defer cleanly until Assign_Alloc-ID populates the kernel slot.  A
+        // slot already carrying this exact GEM port wins over any other slot
+        // with the same alloc_id, so repeated reconcile passes stay idempotent
+        // when several channels share one allocation.
+        let matched = kernel_tconts
+            .iter()
+            .find(|t| {
+                t.valid
+                    && t.channel >= 1
+                    && t.alloc_id == path.alloc_id
+                    && t.gem_or_llid == path.gem_id
+                    && t.outer_vid == path.outer_vid
+            })
+            .or_else(|| {
+                kernel_tconts
+                    .iter()
+                    .find(|t| t.valid && t.channel >= 1 && t.alloc_id == path.alloc_id)
+            });
+        let mut moved = false;
+        let target_ch = if let Some(entry) = matched {
+            if claimed.contains(&entry.channel) {
+                match free_kernel_channel(kernel_tconts, &claimed) {
+                    Some(ch) => {
+                        moved = true;
+                        ch
+                    }
+                    None => {
+                        any_deferred = true;
+                        continue;
+                    }
+                }
+            } else if entry.gem_or_llid == path.gem_id && entry.outer_vid == path.outer_vid {
+                claimed.insert(entry.channel);
+                continue; // already in sync
+            } else {
+                entry.channel
+            }
+        } else if is_xg {
+            any_deferred = true;
+            continue;
+        } else {
+            let ch = next_gpon_ch;
+            next_gpon_ch = (next_gpon_ch + 1).min(31);
+            ch
+        };
+        claimed.insert(target_ch);
+        plans.push(ChannelPlan {
+            path: path.clone(),
+            channel: target_ch,
+            moved,
+        });
+    }
+    (plans, any_deferred)
+}
+
+/// Kernel T-CONT data slots left behind by earlier reconcile passes that no
+/// longer belong to any resolved path.
+///
+/// The two-pass reconcile can strand valid placeholder slots: before the OLT
+/// lands its ME 84 VLAN-tagging SETs, resolve_provisioning yields outer_vid 0
+/// unicast paths that plan onto the lowest free channels (3/5/7 on the Nokia
+/// XG-040G-MD); once the real VIDs resolve, those paths match by alloc_id and
+/// move to other channels, and nothing retires the vid-0 slots.  The kernel
+/// dump is taken before the SET_TCONT batch is sent, which is safe: a REPAIR
+/// plan target keeps its old gem/vid until the SET lands, and plan target
+/// channels are excluded explicitly.  `gem_or_llid != 0` keeps the PLOAM
+/// Assign_Alloc-ID slot (alloc 1065, empty GEM/VID) untouched.
+fn stale_kernel_channels(
+    kernel_tconts: &[KernelTcontEntry],
+    paths: &[ResolvedDataPath],
+    plans: &[ChannelPlan],
+) -> Vec<KernelTcontEntry> {
+    let referenced: BTreeSet<(u16, u16)> = paths
+        .iter()
+        .map(|p| (p.gem_id, p.outer_vid))
+        .collect();
+    let planned: BTreeSet<u32> = plans.iter().map(|p| p.channel).collect();
+    kernel_tconts
+        .iter()
+        .filter(|t| {
+            t.valid
+                && t.channel >= 1
+                && t.alloc_id != 0
+                && t.gem_or_llid != 0
+                && !planned.contains(&t.channel)
+                && !referenced.contains(&(t.gem_or_llid, t.outer_vid))
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn xpon_get_bosa(client: &mut NetlinkClient, family: u16) -> Result<BosaOpticalSample, Error> {
@@ -138,35 +290,69 @@ pub fn xpon_get_tconts(
         client.request(family, uapi::XPON_CMD_GET_TCONTS, uapi::AIROHA_NL_VERSION, 0, &[])?;
     let mut out = Vec::new();
     for reply in replies {
-        let Ok(ch) = reply.attrs.u32(uapi::XPON_A_TCONT) else {
-            continue;
-        };
-        let valid = reply
-            .attrs
-            .u8(uapi::XPON_A_TCONT_VALID)
-            .map(|v| v != 0)
-            .unwrap_or(false);
-        let alloc_id = reply
-            .attrs
-            .u32(uapi::XPON_A_ALLOC_ID)
-            .unwrap_or(0) as u16;
-        let gem_or_llid = reply
-            .attrs
-            .u32(uapi::XPON_A_GEM_OR_LLID)
-            .unwrap_or(0) as u16;
-        let outer_vid = reply
-            .attrs
-            .u32(uapi::XPON_A_OUTER_VID)
-            .unwrap_or(0) as u16;
-        out.push(KernelTcontEntry {
-            channel: ch,
-            alloc_id,
-            gem_or_llid,
-            outer_vid,
-            valid,
-        });
+        out.extend(tcont_entries_from(&reply.attrs));
     }
     Ok(out)
+}
+
+/// Decode a little-endian netlink u32 payload, zero-padding short buffers.
+fn nl_u32(data: &[u8]) -> u32 {
+    let mut buf = [0u8; 4];
+    let n = data.len().min(4);
+    buf[..n].copy_from_slice(&data[..n]);
+    u32::from_le_bytes(buf)
+}
+
+/// Decode a little-endian netlink u64 payload, zero-padding short buffers.
+fn nl_u64(data: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    let n = data.len().min(8);
+    buf[..n].copy_from_slice(&data[..n]);
+    u64::from_le_bytes(buf)
+}
+
+/// Group the repeated per-slot attributes of one GET_TCONTS reply into
+/// entries.  The kernel packs all 32 T-CONT slots into a single reply and
+/// repeats one attribute of each kind per slot; `AttrList::raw` returns
+/// only the first match, so positional grouping is required to see slots
+/// 1..31.  A kernel that predates ALLOC_ID reporting omits that attribute
+/// entirely and yields alloc_id 0 for every slot; a kernel that predates
+/// per-slot counters omits the TX/RX attributes and yields zero counters.
+fn tcont_entries_from(attrs: &AttrList) -> Vec<KernelTcontEntry> {
+    let channels = attrs.raw_all(uapi::XPON_A_TCONT);
+    let allocs = attrs.raw_all(uapi::XPON_A_ALLOC_ID);
+    let gems = attrs.raw_all(uapi::XPON_A_GEM_OR_LLID);
+    let vids = attrs.raw_all(uapi::XPON_A_OUTER_VID);
+    let valids = attrs.raw_all(uapi::XPON_A_TCONT_VALID);
+    let tx_pkts = attrs.raw_all(uapi::XPON_A_TX_PACKETS);
+    let tx_bytes = attrs.raw_all(uapi::XPON_A_TX_BYTES);
+    let rx_pkts = attrs.raw_all(uapi::XPON_A_RX_PACKETS);
+    let rx_bytes = attrs.raw_all(uapi::XPON_A_RX_BYTES);
+    let has_alloc = allocs.len() == channels.len();
+    channels
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| KernelTcontEntry {
+            channel: nl_u32(ch),
+            alloc_id: if has_alloc {
+                nl_u32(allocs[i]) as u16
+            } else {
+                0
+            },
+            gem_or_llid: gems.get(i).map(|v| nl_u32(v) as u16).unwrap_or(0),
+            outer_vid: vids.get(i).map(|v| nl_u32(v) as u16).unwrap_or(0),
+            valid: valids
+                .get(i)
+                .and_then(|v| v.first())
+                .copied()
+                .unwrap_or(0)
+                != 0,
+            tx_packets: tx_pkts.get(i).map(|v| nl_u64(v)).unwrap_or(0),
+            tx_bytes: tx_bytes.get(i).map(|v| nl_u64(v)).unwrap_or(0),
+            rx_packets: rx_pkts.get(i).map(|v| nl_u64(v)).unwrap_or(0),
+            rx_bytes: rx_bytes.get(i).map(|v| nl_u64(v)).unwrap_or(0),
+        })
+        .collect()
 }
 
 pub fn xpon_get_state(client: &mut NetlinkClient, family: u16) -> Result<XponState, Error> {
@@ -216,13 +402,12 @@ pub fn xpon_set_tx_disable(
     Ok(())
 }
 
-/// Push the effective identity through the xPON SET_AUTH ABI.  Only present
-/// fields are sent; at least one auth attribute must be available.
-pub fn xpon_set_auth(
-    client: &mut NetlinkClient,
-    family: u16,
-    identity: &Identity,
-) -> Result<(), Error> {
+/// Build the SET_AUTH attribute list from the effective identity.  Only
+/// present fields are sent; at least one auth attribute must be available.
+/// In 'password' / 'loidpassword' modes the password string is additionally
+/// pushed as the protocol-level credential: the GPON PLOAM Password (first
+/// 10 bytes) and the zero-padded 36-byte XG(S)-PON Registration-ID.
+fn xpon_auth_attrs(identity: &Identity) -> Result<Vec<Attr>, Error> {
     let mut attrs = Vec::new();
     if let Some(loid) = &identity.loid {
         attrs.push(Attr::string(uapi::XPON_A_LOID, loid));
@@ -234,7 +419,12 @@ pub fn xpon_set_auth(
         attrs.push(Attr::bytes(uapi::XPON_A_SERIAL_NUMBER, &serial));
     }
     if let Some(reg_id) = identity.reg_id {
-        attrs.push(Attr::u32(uapi::XPON_A_REG_ID, reg_id));
+        // The netlink ABI carries reg_id as u32.  The XG(S)-PON registration
+        // credential travels separately as the 36-byte REG_ID_BYTES attribute,
+        // so a numeric reg_id beyond u32::MAX is retained for display only.
+        if let Ok(reg_id32) = u32::try_from(reg_id) {
+            attrs.push(Attr::u32(uapi::XPON_A_REG_ID, reg_id32));
+        }
     }
     if let Some(vendor_name) = &identity.vendor_name {
         attrs.push(Attr::string(uapi::XPON_A_VENDOR, vendor_name));
@@ -244,9 +434,32 @@ pub fn xpon_set_auth(
             &String::from_utf8_lossy(&vendor_id),
         ));
     }
+    if identity.password_auth_enabled() {
+        if let Some(password) = identity.password.as_deref().filter(|p| !p.is_empty()) {
+            let ploam: Vec<u8> = password
+                .bytes()
+                .take(uapi::PLOAM_PASSWORD_LEN)
+                .collect();
+            attrs.push(Attr::bytes(uapi::XPON_A_PLOAM_PASSWORD, &ploam));
+            let mut reg_id = vec![0u8; uapi::REG_ID_LEN];
+            let n = password.len().min(reg_id.len());
+            reg_id[..n].copy_from_slice(&password.as_bytes()[..n]);
+            attrs.push(Attr::bytes(uapi::XPON_A_REG_ID_BYTES, &reg_id));
+        }
+    }
     if attrs.is_empty() {
         return Err(Error::InvalidInput("identity has no auth fields to send".into()));
     }
+    Ok(attrs)
+}
+
+/// Push the effective identity through the xPON SET_AUTH ABI.
+pub fn xpon_set_auth(
+    client: &mut NetlinkClient,
+    family: u16,
+    identity: &Identity,
+) -> Result<(), Error> {
+    let attrs = xpon_auth_attrs(identity)?;
     client.request(
         family,
         uapi::XPON_CMD_SET_AUTH,
@@ -284,7 +497,19 @@ pub struct ResolvedDataPath {
     pub alloc_id: u16,
     pub gem_id: u16,
     pub outer_vid: u16,
+    /// Upstream 802.1p priority bitmask (one bit per matched ME 130 mapper
+    /// entry).  Zero means "any" and is normalised to 0xff at the kernel
+    /// boundary.
+    pub pbit_mask: u8,
     pub multicast: bool,
+}
+
+/// Read a big-endian u16 attribute from a managed entity.
+fn attr_u16(entity: &ManagedEntity, idx: u8) -> Option<u16> {
+    entity
+        .get_attr(idx)
+        .filter(|b| b.len() >= 2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -356,7 +581,7 @@ impl MibDb {
     }
 
     fn ctc_loid_me_enabled(&self) -> bool {
-        self.identity.effective_auth_mode() == "loid"
+        self.identity.loid_auth_enabled()
             && self
                 .identity
                 .loid
@@ -534,10 +759,10 @@ impl MibDb {
         onu.set_attr(7, vec![0]); // administrative state: unlocked
         onu.set_attr(8, vec![0]); // operational state: enabled
         onu.set_attr(9, vec![0]); // ONU survival time
-        let loid = if self.identity.effective_auth_mode() == "password" {
-            String::new()
-        } else {
+        let loid = if self.identity.loid_auth_enabled() {
             self.identity.loid.clone().unwrap_or_default()
+        } else {
+            String::new()
         };
         onu.set_attr(10, fixed_ascii(&loid, 24));
         let password = self.identity.password.clone().unwrap_or_default();
@@ -614,7 +839,8 @@ impl MibDb {
             self.entities.insert((class_id, 0), cap);
         }
 
-        // CTC LOID Auth ME (0xfffa): ONLY present when auth_mode == loid && !loid.is_empty().
+        // CTC LOID Auth ME (0xfffa): ONLY present when auth_mode is loid or
+        // loidpassword && !loid.is_empty().
         if self.ctc_loid_me_enabled() {
             let mut loid_me = ManagedEntity::new(CLASS_CTC_LOID_AUTH, 0);
             let op_str = if operator_id.is_empty() { "CTC " } else { &operator_id };
@@ -709,7 +935,7 @@ impl MibDb {
         for ordinal in 0..tcont_count {
             let instance = self.profile.instance_id(MeKind::TCont, ordinal);
             let mut tcont = ManagedEntity::new(CLASS_T_CONT, instance);
-            tcont.set_attr(1, vec![0x00, 0xff]); // default Alloc-ID before PLOAM assignment
+            tcont.set_attr(1, vec![0xff, 0xff]); // default Alloc-ID before PLOAM assignment
             tcont.set_attr(2, vec![1]);
             tcont.set_attr(3, vec![0]);
             self.entities.insert((CLASS_T_CONT, instance), tcont);
@@ -777,41 +1003,52 @@ impl MibDb {
         self.entities.insert((CLASS_OMCI, 0), omci);
     }
 
-    /// Resolve full G.988 data paths (`268 -> 262 / 266 -> 130 / 47 -> 84 / 171`
-    /// plus multicast `281 / 309`) with single-GEM fallback when no VLAN rule exists.
+    /// Resolve the full G.988 data paths with the pbs05 provisioning-graph
+    /// walk: ME 262 Alloc-ID map -> ME 268 unicast candidates (direction 3)
+    /// -> ME 281 multicast candidates -> ME 130 pbit masks -> ME 47 bridge
+    /// ports (tp_type 3/5/6) -> ME 84 VLAN tagging pairing with cartesian
+    /// expansion, plus mapper / bare-GEM / multicast fallbacks.  `outer_vid`
+    /// 0 plays the role of pbs05's DATA_PATH_VLAN_ANY (untagged / any).
     pub fn resolve_provisioning(&self) -> (Vec<ResolvedDataPath>, ResolvedVlans) {
         let mut vlans = ResolvedVlans::default();
         let mut unicast_vids = BTreeSet::new();
         let mut multicast_vids = BTreeSet::new();
         let mut igmp_vids = BTreeSet::new();
 
-        // Collect VLANs from ME 84 (VLAN tagging filter) keyed by bridge port instance.
-        let mut port_vids: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+        // Parse every ME 84 (VLAN tagging filter) once: keep the raw TCI list
+        // for bridge-port pairing below and collect all VLANs for the status
+        // report.
+        let mut filters: BTreeMap<u16, (u8, usize, Vec<u16>)> = BTreeMap::new();
         for ((cls, inst), entity) in &self.entities {
-            if *cls == CLASS_VLAN_TAGGING_FILTER {
-                let raw = entity.get_attr(1).unwrap_or(&[]);
-                let num = entity
-                    .get_attr(3)
-                    .and_then(|b| b.first())
-                    .copied()
-                    .unwrap_or(0) as usize;
-                let mut list = Vec::new();
-                for entry in raw.chunks_exact(2).take(num.min(12)) {
-                    let tci = u16::from_be_bytes([entry[0], entry[1]]);
-                    let vid = tci & 0x0fff;
-                    if vid != 0 && vid < 4095 {
-                        list.push(vid);
-                        unicast_vids.insert(vid);
-                    }
-                }
-                if !list.is_empty() {
-                    port_vids.insert(*inst, list);
+            if *cls != CLASS_VLAN_TAGGING_FILTER {
+                continue;
+            }
+            let op = entity.get_attr(2).and_then(|b| b.first()).copied().unwrap_or(0);
+            let count = entity
+                .get_attr(3)
+                .and_then(|b| b.first())
+                .copied()
+                .unwrap_or(0)
+                .min(12) as usize;
+            let raw = entity
+                .get_attr(1)
+                .map(|b| b.to_vec())
+                .unwrap_or_default();
+            let tcis: Vec<u16> = raw
+                .chunks_exact(2)
+                .take(count)
+                .map(|e| u16::from_be_bytes([e[0], e[1]]))
+                .collect();
+            for &tci in &tcis {
+                let vid = tci & 0x0fff;
+                if (1..4095).contains(&vid) {
+                    unicast_vids.insert(vid);
                 }
             }
+            filters.insert(*inst, (op, count, tcis));
         }
 
         // Collect VLANs from ME 171 (Extended VLAN tagging operation) rules.
-        let mut me171_vids: Vec<u16> = Vec::new();
         for ((cls, _), entity) in &self.entities {
             if *cls == CLASS_EXTENDED_VLAN {
                 if let Ok(ext) = ExtendedVlan::from_entity(entity) {
@@ -824,9 +1061,6 @@ impl MibDb {
                         ] {
                             if (1..4095).contains(&vid) {
                                 unicast_vids.insert(vid);
-                                if !me171_vids.contains(&vid) {
-                                    me171_vids.push(vid);
-                                }
                             }
                         }
                     }
@@ -855,127 +1089,203 @@ impl MibDb {
             }
         }
 
-        // Build map: 802.1p mapper (ME 130) -> associated bridge port VIDs (ME 47 -> ME 84).
-        let mut mapper_to_vids: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
-        let mut gem_iw_to_vids: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+        // ① T-CONT allocation map: ME 262 attr 1, 0xffff means unassigned.
+        let mut tcont_alloc: BTreeMap<u16, u16> = BTreeMap::new();
         for ((cls, inst), entity) in &self.entities {
-            if *cls == CLASS_MAC_BRIDGE_PORT_CFG {
-                let tp_type = entity.get_attr(3).and_then(|b| b.first()).copied().unwrap_or(0);
-                let tp_ptr = entity
-                    .get_attr(4)
-                    .filter(|b| b.len() >= 2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                    .unwrap_or(0);
-                if let Some(vids) = port_vids.get(inst) {
-                    if tp_type == 3 {
-                        mapper_to_vids.entry(tp_ptr).or_default().extend(vids.iter().copied());
-                    } else if tp_type == 5 {
-                        gem_iw_to_vids.entry(tp_ptr).or_default().extend(vids.iter().copied());
-                    }
+            if *cls != CLASS_T_CONT {
+                continue;
+            }
+            if let Some(alloc) = attr_u16(entity, 1) {
+                if alloc != 0xffff {
+                    tcont_alloc.insert(*inst, alloc);
                 }
             }
         }
 
-        // Propagate 802.1p mapper (ME 130) pointers (attrs 2..=9) down to ME 266 GEM IW TPs.
-        for ((cls, inst), entity) in &self.entities {
-            if *cls == CLASS_DOT1P_MAPPER {
-                let vids = mapper_to_vids.get(inst).cloned().unwrap_or_default();
-                for prio_attr in 2u8..=9u8 {
-                    if let Some(b) = entity.get_attr(prio_attr).filter(|b| b.len() >= 2) {
-                        let iw_ptr = u16::from_be_bytes([b[0], b[1]]);
-                        if iw_ptr != 0 && iw_ptr != 0xffff && !vids.is_empty() {
-                            gem_iw_to_vids.entry(iw_ptr).or_default().extend(vids.iter().copied());
-                        }
-                    }
-                }
-            }
-        }
-
-        // Map GEM CTP instance -> VIDs via ME 266 (GEM IW TP).
-        let mut ctp_to_vids: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
-        for ((cls, inst), entity) in &self.entities {
-            if *cls == CLASS_GEM_IW_TP {
-                let ctp_ptr = entity
-                    .get_attr(1)
-                    .filter(|b| b.len() >= 2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                    .unwrap_or(0);
-                let svc_ptr = entity
-                    .get_attr(3)
-                    .filter(|b| b.len() >= 2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                    .unwrap_or(0);
-                let mut vids = gem_iw_to_vids.get(inst).cloned().unwrap_or_default();
-                if vids.is_empty() {
-                    if let Some(mv) = mapper_to_vids.get(&svc_ptr) {
-                        vids.extend(mv.iter().copied());
-                    }
-                }
-                if !vids.is_empty() {
-                    ctp_to_vids.entry(ctp_ptr).or_default().extend(vids);
-                }
-            }
-        }
-
-        // Collect multicast GEM CTP instances from ME 281.
-        let mut mc_ctps = BTreeSet::new();
-        for ((cls, _), entity) in &self.entities {
-            if *cls == CLASS_MULTICAST_GEM_IW {
-                if let Some(b) = entity.get_attr(1).filter(|b| b.len() >= 2) {
-                    mc_ctps.insert(u16::from_be_bytes([b[0], b[1]]));
-                }
-            }
-        }
-
-        // Emit resolved data paths from ME 268 -> ME 262 T-CONT.
-        let mut paths = Vec::new();
+        // ② Unicast candidates from ME 268 (direction 3 only) plus the
+        //    GEM-id-by-entity map used by the multicast and mapper walks.
+        let mut gem_id_by_entity: BTreeMap<u16, u16> = BTreeMap::new();
+        let mut unicast_by_entity: BTreeMap<u16, ResolvedDataPath> = BTreeMap::new();
         for ((cls, inst), entity) in &self.entities {
             if *cls != CLASS_GEM_PORT_NETWORK_CTP {
                 continue;
             }
-            let gem_id = entity
-                .get_attr(1)
-                .filter(|b| b.len() >= 2)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                .unwrap_or(0);
-            if gem_id == 0 {
+            let gem_id = attr_u16(entity, 1);
+            let tcont = attr_u16(entity, 2);
+            let dir = entity.get_attr(3).and_then(|b| b.first()).copied();
+            if let Some(gem_id) = gem_id {
+                gem_id_by_entity.insert(*inst, gem_id);
+            }
+            if let (Some(gem_id), Some(tcont), Some(3)) = (gem_id, tcont, dir) {
+                if let Some(&alloc_id) = tcont_alloc.get(&tcont) {
+                    unicast_by_entity.insert(
+                        *inst,
+                        ResolvedDataPath {
+                            alloc_id,
+                            gem_id,
+                            outer_vid: 0,
+                            pbit_mask: 0,
+                            multicast: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        // ③ Multicast candidates from ME 281: attr 1 points at a GEM CTP;
+        //    that GEM carries downstream multicast on any VID / pbit.
+        let mut multicast_by_iwtp: BTreeMap<u16, ResolvedDataPath> = BTreeMap::new();
+        for ((cls, inst), entity) in &self.entities {
+            if *cls != CLASS_MULTICAST_GEM_IW {
                 continue;
             }
-            let tcont_ptr = entity
-                .get_attr(2)
-                .filter(|b| b.len() >= 2)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                .unwrap_or(0);
-            let dir = entity.get_attr(3).and_then(|b| b.first()).copied().unwrap_or(3);
-            let is_mc = mc_ctps.contains(inst) || dir == 2;
-            let alloc_id = if is_mc {
-                0
-            } else {
-                self.entities
-                    .get(&(CLASS_T_CONT, tcont_ptr))
-                    .and_then(|t| t.get_attr(1))
-                    .filter(|b| b.len() >= 2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                    .filter(|a| *a != 0 && *a != 0x00ff && *a != 0xffff)
-                    .unwrap_or(0)
+            let Some(ctp_entity) = attr_u16(entity, 1) else {
+                continue;
             };
-            let outer_vid = ctp_to_vids
-                .get(inst)
-                .and_then(|v| v.first().copied())
-                .or_else(|| if is_mc { multicast_vids.iter().next().copied() } else { me171_vids.first().copied() })
-                .unwrap_or(0);
-            paths.push(ResolvedDataPath {
-                alloc_id,
-                gem_id,
-                outer_vid,
-                multicast: is_mc,
-            });
+            let Some(&gem_id) = gem_id_by_entity.get(&ctp_entity) else {
+                continue;
+            };
+            multicast_by_iwtp.insert(
+                *inst,
+                ResolvedDataPath {
+                    alloc_id: u16::MAX,
+                    gem_id,
+                    outer_vid: 0,
+                    pbit_mask: u8::MAX,
+                    multicast: true,
+                },
+            );
+        }
+
+        // ④ 802.1p mapper (ME 130) attrs 2..9 point at GEM IW TPs (or a
+        //    direct GEM CTP entity) for P-bits 0..7; OR the pbit into the
+        //    per-(mapper, GEM) candidate.
+        let mut mapper_paths: BTreeMap<(u16, u16), ResolvedDataPath> = BTreeMap::new();
+        for ((cls, inst), entity) in &self.entities {
+            if *cls != CLASS_DOT1P_MAPPER {
+                continue;
+            }
+            for pbit in 0u8..8 {
+                let Some(pointer) = attr_u16(entity, pbit + 2) else {
+                    continue;
+                };
+                if pointer == 0xffff {
+                    continue;
+                }
+                let ctp_entity = self
+                    .entities
+                    .get(&(CLASS_GEM_IW_TP, pointer))
+                    .and_then(|e| attr_u16(e, 1))
+                    .unwrap_or(pointer);
+                if let Some(path) = unicast_by_entity.get(&ctp_entity) {
+                    let mapped =
+                        mapper_paths.entry((*inst, path.gem_id)).or_insert_with(|| path.clone());
+                    mapped.pbit_mask |= 1 << pbit;
+                }
+            }
+        }
+
+        // ⑤ MAC bridge port (ME 47): tp_type 3 resolves through an 802.1p
+        //    mapper, type 5 through a GEM IW TP, type 6 through a Multicast
+        //    GEM IW TP.  Each path ends at a GEM CTP.
+        let mut bridge_paths: BTreeMap<u16, Vec<ResolvedDataPath>> = BTreeMap::new();
+        for ((cls, inst), entity) in &self.entities {
+            if *cls != CLASS_MAC_BRIDGE_PORT_CFG {
+                continue;
+            }
+            let tp_type = entity.get_attr(3).and_then(|b| b.first()).copied();
+            let Some(pointer) = attr_u16(entity, 4) else {
+                continue;
+            };
+            let paths: Vec<ResolvedDataPath> = match tp_type {
+                Some(3) => mapper_paths
+                    .iter()
+                    .filter(|((mapper_id, _), _)| *mapper_id == pointer)
+                    .map(|(_, path)| path.clone())
+                    .collect(),
+                Some(5) => self
+                    .entities
+                    .get(&(CLASS_GEM_IW_TP, pointer))
+                    .and_then(|e| attr_u16(e, 1))
+                    .and_then(|ctp_entity| unicast_by_entity.get(&ctp_entity))
+                    .cloned()
+                    .into_iter()
+                    .collect(),
+                Some(6) => multicast_by_iwtp.get(&pointer).cloned().into_iter().collect(),
+                _ => Vec::new(),
+            };
+            if !paths.is_empty() {
+                bridge_paths.insert(*inst, paths);
+            }
+        }
+
+        // ⑥ A VLAN filter sharing the bridge-port instance selects the GEM
+        //    paths: tagging operations clone each path per VID (pbit default
+        //    0xff when unset), P-bit operations keep only matching priorities.
+        let mut data_paths: Vec<ResolvedDataPath> = Vec::new();
+        for (inst, paths) in bridge_paths {
+            let Some((op, _count, tcis)) = filters.get(&inst) else {
+                data_paths.extend(paths);
+                continue;
+            };
+            let before = data_paths.len();
+            for &tci in tcis {
+                match op {
+                    0x03 | 0x04 | 0x0f | 0x10 | 0x16 => {
+                        let vlan_id = tci & 0x0fff;
+                        if !(1..=4094).contains(&vlan_id) {
+                            continue;
+                        }
+                        for path in &paths {
+                            let mut path = path.clone();
+                            path.outer_vid = vlan_id;
+                            if path.pbit_mask == 0 {
+                                path.pbit_mask = u8::MAX;
+                            }
+                            data_paths.push(path);
+                        }
+                    }
+                    0x07 | 0x08 | 0x11 | 0x12 => {
+                        let pbit = ((tci >> 13) & 7) as u8;
+                        for path in &paths {
+                            if path.pbit_mask == 0 || path.pbit_mask & (1 << pbit) != 0 {
+                                let mut path = path.clone();
+                                path.pbit_mask = 1 << pbit;
+                                data_paths.push(path);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if data_paths.len() == before {
+                data_paths.extend(paths);
+            }
+        }
+
+        // ⑦ Fallbacks: no unicast path yet -> mapper candidates, then bare
+        //    GEM CTP candidates (single-GEM provisioning without bridges).
+        if !data_paths.iter().any(|path| !path.multicast) {
+            data_paths.extend(mapper_paths.into_values());
+        }
+        if !data_paths.iter().any(|path| !path.multicast) {
+            data_paths.extend(unicast_by_entity.into_values());
+        }
+        // ⑧ Class 281 activates its downstream GEM at creation time; add it
+        //    unless a bridge path already carries concrete VIDs for that GEM.
+        for path in multicast_by_iwtp.into_values() {
+            if !data_paths
+                .iter()
+                .any(|current| current.multicast && current.gem_id == path.gem_id)
+            {
+                data_paths.push(path);
+            }
         }
 
         vlans.unicast = unicast_vids.into_iter().collect();
         vlans.multicast = multicast_vids.into_iter().collect();
         vlans.igmp = igmp_vids.into_iter().collect();
-        (paths, vlans)
+        (data_paths, vlans)
     }
 
     /// Format a redacted human-readable MIB dump (omitting PSK, passwords, and keys).
@@ -1020,6 +1330,12 @@ impl MibDb {
             for (class, instance, mask, data) in entity.upload_chunks() {
                 self.snapshot.push(UploadChunk { class, instance, mask, data });
             }
+        }
+        // Diagnostic cap: report only the first N chunks so the OLT-side MIB
+        // walk limit can be probed without trimming the MIB (0 = unlimited).
+        let limit = usize::from(self.identity.mib_upload_limit());
+        if limit > 0 && self.snapshot.len() > limit {
+            self.snapshot.truncate(limit);
         }
         u16::try_from(self.snapshot.len())
             .map_err(|_| Error::Protocol("MIB upload snapshot exceeds 65535 chunks".into()))
@@ -1262,13 +1578,27 @@ impl MibDb {
             ));
         };
         if !self.entities.contains_key(&(request.me_class, request.me_instance)) {
-            return Some(OmciMessage::set_response(
-                request.me_class,
-                request.me_instance,
-                request.transaction_id,
-                RESULT_UNKNOWN_INSTANCE,
-                0,
-            ));
+            // ZTE-class OLTs number T-CONTs densely (0x0001/0x0002) and Set
+            // the Alloc-ID onto instances the ONU scaffold never pre-created,
+            // then retry forever on UNKNOWN_INSTANCE.  Accept such a Set by
+            // creating the T-CONT on demand so the Alloc-ID reaches the MIB
+            // and resolve_provisioning can pair it with the ME 268 pointer.
+            if request.me_class == CLASS_T_CONT && spec.creator == Creator::Onu {
+                let mut created = ManagedEntity::new(CLASS_T_CONT, request.me_instance);
+                created.set_attr(1, vec![0xff, 0xff]);
+                created.set_attr(2, vec![1]);
+                created.set_attr(3, vec![0]);
+                self.entities.insert((request.me_class, request.me_instance), created);
+                self.bump_mib_data_sync();
+            } else {
+                return Some(OmciMessage::set_response(
+                    request.me_class,
+                    request.me_instance,
+                    request.transaction_id,
+                    RESULT_UNKNOWN_INSTANCE,
+                    0,
+                ));
+            }
         }
         let mask = u16::from_be_bytes([request.content[0], request.content[1]]);
         let (attrs, exec_mask) = match spec.parse_set(mask, &request.content[2..], request.extended) {
@@ -1578,15 +1908,18 @@ impl MibDb {
     }
 
     fn handle_mib_upload(&mut self, request: &OmciMessage) -> Option<OmciMessage> {
-        let (result, count) = match self.latch_mib_upload() {
-            Ok(count) => (RESULT_SUCCESS, count),
-            Err(_) => (RESULT_PROCESSING_ERROR, 0),
+        // G.988 9.1.1: the ONU increments MIB data sync on every MIB upload
+        // request; latch afterwards so the uploaded snapshot carries the new
+        // sync value.
+        self.bump_mib_data_sync();
+        let count = match self.latch_mib_upload() {
+            Ok(count) => count,
+            Err(_) => 0,
         };
         Some(OmciMessage::mib_upload_response(
             request.me_class,
             request.me_instance,
             request.transaction_id,
-            result,
             count,
         ))
     }
@@ -2349,14 +2682,26 @@ impl DaemonRuntime {
                 } else {
                     0
                 };
+                let req_hex: String = message
+                    .content
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let rsp_hex: String = response
+                    .content
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
                 self.log(&format!(
-                    "OMCI act={} class={} inst=0x{:04x} mask=0x{:04x} ext={} -> res={:?}",
+                    "OMCI act={} class={} inst=0x{:04x} mask=0x{:04x} ext={} req=[{}] -> res={:?} rsp=[{}]",
                     message.action,
                     message.me_class,
                     message.me_instance,
                     req_mask,
                     message.extended,
-                    response.result()
+                    req_hex,
+                    response.result(),
+                    rsp_hex
                 ));
             }
             let wire = match response.encode() {
@@ -2482,40 +2827,30 @@ impl DaemonRuntime {
                 return;
             }
         };
-        let mut any_deferred = false;
         let is_xg = matches!(self.mode, 2 | 3);
-        let mut next_gpon_ch = 1u32;
-        for path in &paths {
-            if path.multicast {
-                continue;
+        let (plans, mut any_deferred) = plan_kernel_channels(&paths, &kernel_tconts, is_xg);
+        for plan in &plans {
+            let path = &plan.path;
+            if plan.moved {
+                self.log(&format!(
+                    "GEM {} alloc {} shares T-CONT channel with an earlier GEM port; \
+                     using free ch {}",
+                    path.gem_id, path.alloc_id, plan.channel
+                ));
             }
-            if path.alloc_id == 0 {
-                any_deferred = true;
-                continue;
-            }
-            // Match PLOAM-assigned T-CONT channel (1..31) by alloc_id; on XG(S)-PON
-            // defer cleanly until Assign_Alloc-ID populates the kernel slot.
-            let matched = kernel_tconts
-                .iter()
-                .find(|t| t.valid && t.channel >= 1 && t.alloc_id == path.alloc_id);
-            let target_ch = if let Some(entry) = matched {
-                if entry.gem_or_llid == path.gem_id && entry.outer_vid == path.outer_vid {
-                    continue; // already in sync
-                }
-                entry.channel
-            } else if is_xg {
-                any_deferred = true;
-                continue;
-            } else {
-                let ch = next_gpon_ch;
-                next_gpon_ch = (next_gpon_ch + 1).min(31);
-                ch
-            };
             let attrs = [
-                Attr::u32(uapi::XPON_A_TCONT, target_ch),
+                Attr::u32(uapi::XPON_A_TCONT, plan.channel),
                 Attr::u32(uapi::XPON_A_ALLOC_ID, u32::from(path.alloc_id)),
                 Attr::u32(uapi::XPON_A_GEM_OR_LLID, u32::from(path.gem_id)),
                 Attr::u32(uapi::XPON_A_OUTER_VID, u32::from(path.outer_vid)),
+                Attr::u8(
+                    uapi::XPON_A_PBIT,
+                    if path.pbit_mask == 0 {
+                        u8::MAX
+                    } else {
+                        path.pbit_mask
+                    },
+                ),
                 Attr::u8(uapi::XPON_A_TCONT_VALID, 1),
             ];
             if let Err(err) = self.control.request(
@@ -2527,8 +2862,37 @@ impl DaemonRuntime {
             ) {
                 any_deferred = true;
                 self.log(&format!(
-                    "SET_TCONT ch={target_ch} alloc={} gem={} vid={} deferred: {err}",
-                    path.alloc_id, path.gem_id, path.outer_vid
+                    "SET_TCONT ch={} alloc={} gem={} vid={} deferred: {err}",
+                    plan.channel, path.alloc_id, path.gem_id, path.outer_vid
+                ));
+            }
+        }
+        // GC sweep: retire valid data slots that no resolved path references
+        // and that are not plan targets of this pass (stale vid-0 placeholders
+        // from the pre-tagging first pass would otherwise linger forever).
+        for stale in stale_kernel_channels(&kernel_tconts, &paths, &plans) {
+            self.log(&format!(
+                "retiring stale T-CONT slot ch={} alloc={} gem={} vid={}",
+                stale.channel, stale.alloc_id, stale.gem_or_llid, stale.outer_vid
+            ));
+            let attrs = [
+                Attr::u32(uapi::XPON_A_TCONT, stale.channel),
+                Attr::u32(uapi::XPON_A_ALLOC_ID, u32::from(stale.alloc_id)),
+                Attr::u32(uapi::XPON_A_GEM_OR_LLID, u32::from(stale.gem_or_llid)),
+                Attr::u32(uapi::XPON_A_OUTER_VID, u32::from(stale.outer_vid)),
+                Attr::u8(uapi::XPON_A_PBIT, u8::MAX),
+                Attr::u8(uapi::XPON_A_TCONT_VALID, 0),
+            ];
+            if let Err(err) = self.control.request(
+                self.xpon_family,
+                uapi::XPON_CMD_SET_TCONT,
+                uapi::AIROHA_NL_VERSION,
+                0,
+                &attrs,
+            ) {
+                self.log(&format!(
+                    "SET_TCONT ch={} retire deferred: {err}",
+                    stale.channel
                 ));
             }
         }
@@ -2605,6 +2969,93 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_tconts_groups_repeated_slot_attributes() {
+        fn push_attr(buf: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+            let len = (4 + payload.len()) as u16;
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(&kind.to_le_bytes());
+            buf.extend_from_slice(payload);
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+        }
+        // Kernel packs every slot into one reply, interleaving one attribute
+        // of each kind per slot: (channel, alloc, gem, vid, valid).
+        let slots: [(u32, u32, u32, u32, u8); 3] = [
+            (0, 10, 10, 0, 1),
+            (1, 1064, 0, 0, 1),
+            (2, 1065, 0, 0, 1),
+        ];
+        let mut buf = Vec::new();
+        for &(ch, alloc, gem, vid, valid) in &slots {
+            push_attr(&mut buf, uapi::XPON_A_TCONT, &ch.to_le_bytes());
+            push_attr(&mut buf, uapi::XPON_A_ALLOC_ID, &alloc.to_le_bytes());
+            push_attr(&mut buf, uapi::XPON_A_GEM_OR_LLID, &gem.to_le_bytes());
+            push_attr(&mut buf, uapi::XPON_A_OUTER_VID, &vid.to_le_bytes());
+            push_attr(&mut buf, uapi::XPON_A_TCONT_VALID, &[valid]);
+        }
+        let attrs = AttrList::parse(&buf).expect("parse");
+        let entries = tcont_entries_from(&attrs);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].channel, 0);
+        assert_eq!(entries[0].alloc_id, 10);
+        assert_eq!(entries[1].channel, 1);
+        assert_eq!(entries[1].alloc_id, 1064);
+        assert!(entries[1].valid);
+        assert_eq!(entries[2].alloc_id, 1065);
+        assert!(entries[2].valid);
+
+        // A kernel without ALLOC_ID reporting omits the attribute entirely.
+        let mut buf2 = Vec::new();
+        for &(ch, _alloc, gem, vid, valid) in &slots {
+            push_attr(&mut buf2, uapi::XPON_A_TCONT, &ch.to_le_bytes());
+            push_attr(&mut buf2, uapi::XPON_A_GEM_OR_LLID, &gem.to_le_bytes());
+            push_attr(&mut buf2, uapi::XPON_A_OUTER_VID, &vid.to_le_bytes());
+            push_attr(&mut buf2, uapi::XPON_A_TCONT_VALID, &[valid]);
+        }
+        let attrs2 = AttrList::parse(&buf2).expect("parse");
+        let entries2 = tcont_entries_from(&attrs2);
+        assert_eq!(entries2.len(), 3);
+        assert_eq!(entries2[1].channel, 1);
+        assert_eq!(entries2[1].alloc_id, 0);
+
+        // Per-slot counters ride the same positional grouping: TX/RX packets
+        // and bytes are decoded little-endian per slot, and a kernel without
+        // counter reporting simply yields zeros.
+        let counters: [(u64, u64, u64, u64); 2] = [
+            (100, 15000, 7, 896),
+            (0, 0, 42, 5040),
+        ];
+        let mut buf3 = Vec::new();
+        for (i, &(ch, _alloc, gem, vid, valid)) in slots.iter().enumerate() {
+            push_attr(&mut buf3, uapi::XPON_A_TCONT, &ch.to_le_bytes());
+            push_attr(&mut buf3, uapi::XPON_A_ALLOC_ID, &_alloc.to_le_bytes());
+            push_attr(&mut buf3, uapi::XPON_A_GEM_OR_LLID, &gem.to_le_bytes());
+            push_attr(&mut buf3, uapi::XPON_A_OUTER_VID, &vid.to_le_bytes());
+            push_attr(&mut buf3, uapi::XPON_A_TCONT_VALID, &[valid]);
+            if let Some(&(txp, txb, rxp, rxb)) = counters.get(i) {
+                push_attr(&mut buf3, uapi::XPON_A_TX_PACKETS, &txp.to_le_bytes());
+                push_attr(&mut buf3, uapi::XPON_A_TX_BYTES, &txb.to_le_bytes());
+                push_attr(&mut buf3, uapi::XPON_A_RX_PACKETS, &rxp.to_le_bytes());
+                push_attr(&mut buf3, uapi::XPON_A_RX_BYTES, &rxb.to_le_bytes());
+            }
+        }
+        let attrs3 = AttrList::parse(&buf3).expect("parse");
+        let entries3 = tcont_entries_from(&attrs3);
+        assert_eq!(entries3.len(), 3);
+        assert_eq!(entries3[0].tx_packets, 100);
+        assert_eq!(entries3[0].tx_bytes, 15000);
+        assert_eq!(entries3[0].rx_packets, 7);
+        assert_eq!(entries3[0].rx_bytes, 896);
+        assert_eq!(entries3[1].tx_packets, 0);
+        assert_eq!(entries3[1].rx_packets, 42);
+        assert_eq!(entries3[1].rx_bytes, 5040);
+        // Slot 2 has no counter attributes: zeros, no panic.
+        assert_eq!(entries3[2].tx_packets, 0);
+        assert_eq!(entries3[2].rx_bytes, 0);
+    }
     use crate::identity::Identity;
     use crate::me::{VlanRule, CLASS_EXTENDED_VLAN, CLASS_VEIP};
     use crate::omci::{mask_bit, OmciMessage};
@@ -2670,8 +3121,9 @@ mod tests {
 
         let upload = OmciMessage::mib_upload(ONU_DATA_CLASS, 0, 0x12);
         let response = mib.handle_request(&upload).unwrap();
-        assert_eq!(response.result(), Some(RESULT_SUCCESS));
-        let count = u16::from_be_bytes([response.content[1], response.content[2]]);
+        // G.988: baseline MIB Upload response has no result octet; the count
+        // occupies content[0..2].
+        let count = u16::from_be_bytes([response.content[0], response.content[1]]);
         assert!(count > 0);
         let mut found_get = false;
         let mut found_me171 = false;
@@ -2972,6 +3424,87 @@ mod tests {
     }
 
     #[test]
+    fn loidpassword_dual_auth_me_and_set_auth_attrs() {
+        let id = Identity::from_text(concat!(
+            "vendor_id=AXON\n",
+            "fsan=AXON10502603\n",
+            "loid=user@isp\n",
+            "loid_password=SECRET123\n",
+            "auth_mode=loid-and-password\n",
+        ))
+        .unwrap();
+        assert_eq!(id.effective_auth_mode(), "loidpassword");
+
+        // CTC LOID Auth ME 0xfffa is present and carries LOID + password.
+        let mib = MibDb::new(id.clone(), &crate::vendor::GEMTEK_PROFILE, None);
+        assert!(mib.entities.contains_key(&(CLASS_CTC_LOID_AUTH, 0)));
+        let onu = mib.entities.get(&(CLASS_ONU_G, 0)).unwrap();
+        assert_eq!(&onu.get_attr(10).unwrap()[..9], b"user@isp");
+        assert_eq!(onu.get_attr(11).unwrap(), &fixed_ascii("SECRET123", 12));
+
+        // SET_AUTH pushes the derived PLOAM-level credentials.
+        let attrs = xpon_auth_attrs(&id).unwrap();
+        let ploam = attrs
+            .iter()
+            .find(|a| a.kind == uapi::XPON_A_PLOAM_PASSWORD)
+            .unwrap();
+        assert_eq!(ploam.data, b"SECRET123");
+        let reg = attrs
+            .iter()
+            .find(|a| a.kind == uapi::XPON_A_REG_ID_BYTES)
+            .unwrap();
+        assert_eq!(reg.data.len(), uapi::REG_ID_LEN);
+        assert_eq!(&reg.data[..9], b"SECRET123");
+        assert!(reg.data[9..].iter().all(|b| *b == 0));
+
+        // Plain 'loid' mode keeps the OMCI-only credential set.
+        let mut loid_only = id;
+        loid_only.apply_kv("auth_mode", "loid").unwrap();
+        let attrs = xpon_auth_attrs(&loid_only).unwrap();
+        assert!(!attrs
+            .iter()
+            .any(|a| a.kind == uapi::XPON_A_PLOAM_PASSWORD));
+        assert!(!attrs
+            .iter()
+            .any(|a| a.kind == uapi::XPON_A_REG_ID_BYTES));
+    }
+
+    #[test]
+    fn reg_id_beyond_u32_is_retained_but_not_pushed() {
+        let id = Identity::from_text(concat!(
+            "vendor_id=AXON\n",
+            "fsan=AXON10502603\n",
+            "loid_password=5917802079\n",
+            "auth_mode=loidpassword\n",
+            "reg_id=5917802079\n",
+        ))
+        .unwrap();
+        assert_eq!(id.reg_id, Some(5_917_802_079));
+
+        // The netlink reg_id attribute is u32-wide; an oversized numeric
+        // reg_id is skipped while the 36-byte registration credential is
+        // still pushed from the password.
+        let attrs = xpon_auth_attrs(&id).unwrap();
+        assert!(!attrs.iter().any(|a| a.kind == uapi::XPON_A_REG_ID));
+        assert!(attrs
+            .iter()
+            .any(|a| a.kind == uapi::XPON_A_REG_ID_BYTES));
+
+        // A reg_id that fits u32 is still pushed as the netlink attribute.
+        let mut small = id;
+        small.apply_kv("reg_id", "4294967295").unwrap();
+        let attrs = xpon_auth_attrs(&small).unwrap();
+        assert_eq!(
+            attrs
+                .iter()
+                .find(|a| a.kind == uapi::XPON_A_REG_ID)
+                .unwrap()
+                .data,
+            u32::MAX.to_le_bytes()
+        );
+    }
+
+    #[test]
     fn omcc_version_auth_mode_carrier_and_me332_psk() {
         let mut id = Identity::from_text(concat!(
             "vendor_id=AXON\n",
@@ -3134,16 +3667,16 @@ mod tests {
                 .result(),
             Some(RESULT_SUCCESS)
         );
-        // Set T-CONT 0 Alloc-ID = 1024 and create ME 268 (11B required SBC, omitting optional attrs 9 & 10).
+        // Set T-CONT 0x8000 Alloc-ID = 1024 and create ME 268 (11B required SBC, omitting optional attrs 9 & 10).
         assert_eq!(
-            mib.handle_request(&OmciMessage::set(CLASS_T_CONT, 0, 0x74, mask_bit(1), &1024u16.to_be_bytes()))
+            mib.handle_request(&OmciMessage::set(CLASS_T_CONT, 0x8000, 0x74, mask_bit(1), &1024u16.to_be_bytes()))
                 .unwrap()
                 .result(),
             Some(RESULT_SUCCESS)
         );
         let mut gem_11b = Vec::new();
         gem_11b.extend_from_slice(&256u16.to_be_bytes()); // Port-ID 256
-        gem_11b.extend_from_slice(&0u16.to_be_bytes());   // T-CONT ptr 0
+        gem_11b.extend_from_slice(&0x8000u16.to_be_bytes()); // T-CONT ptr 0x8000 (scaffold slot 0)
         gem_11b.push(3);                                  // bidirectional
         gem_11b.extend_from_slice(&0u16.to_be_bytes());   // TM ptr
         gem_11b.extend_from_slice(&1u16.to_be_bytes());   // US TD ptr
@@ -3154,12 +3687,34 @@ mod tests {
                 .result(),
             Some(RESULT_SUCCESS)
         );
+        // ZTE-style dense T-CONT numbering: the OLT Sets the Alloc-ID onto an
+        // instance the scaffold never created; create-on-set must accept it.
+        assert_eq!(
+            mib.handle_request(&OmciMessage::set(CLASS_T_CONT, 0x0002, 0x76, mask_bit(1), &1064u16.to_be_bytes()))
+                .unwrap()
+                .result(),
+            Some(RESULT_SUCCESS)
+        );
+        assert_eq!(
+            mib.entities[&(CLASS_T_CONT, 0x0002)].get_attr(1).unwrap(),
+            &[0x04, 0x28]
+        );
+        let mut gem_dense = Vec::new();
+        gem_dense.extend_from_slice(&1126u16.to_be_bytes()); // Port-ID 1126
+        gem_dense.extend_from_slice(&0x0002u16.to_be_bytes()); // T-CONT ptr 0x0002 (dense)
+        gem_dense.push(3);                                   // bidirectional
+        gem_dense.extend_from_slice(&0xffffu16.to_be_bytes()); // TM ptr
+        gem_dense.extend_from_slice(&0u16.to_be_bytes());   // US TD ptr
+        gem_dense.extend_from_slice(&0u16.to_be_bytes());   // DS PQ ptr
+        assert_eq!(
+            mib.handle_request(&OmciMessage::create(CLASS_GEM_PORT_NETWORK_CTP, 2, 0x77, gem_dense).extended(true))
+                .unwrap()
+                .result(),
+            Some(RESULT_SUCCESS)
+        );
         // Single-GEM fallback resolves unicast path even without VLAN filter MEs.
         let (paths, _vlans) = mib.resolve_provisioning();
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].alloc_id, 1024);
-        assert_eq!(paths[0].gem_id, 256);
-        assert_eq!(paths[0].outer_vid, 0);
+        assert!(paths.iter().any(|p| p.alloc_id == 1064 && p.gem_id == 1126));
 
         // 3. ALCL HGU layout exposes VEIP 0xff01, Circuit Pack 0xffff, ANI-G 0x8001 (SR=1).
         let mut alcl_id = test_identity();
@@ -3192,5 +3747,182 @@ mod tests {
         let dump = mib.format_redacted_dump();
         assert!(!dump.contains("736563726574")); // "secret" in hex must be redacted
         assert!(dump.contains("<redacted"));
+    }
+
+    #[test]
+    fn resolve_provisioning_nokia_bridge_mapper_vlan_chain() {
+        // Nokia OLT ground-truth shape: the ME 47 bridge port (tp_type 3)
+        // points at the 802.1p mapper, mapper attrs resolve through ME 266 to
+        // the GEM CTP, and the ME 84 tagging filter shares the bridge-port
+        // instance with operation 0x10 (tag pushing) carrying the service VID.
+        let mut mib = MibDb::new(test_identity(), &crate::vendor::NOKIA_PROFILE, None);
+        // T-CONT 0 with alloc-id 1064 (0x0428).
+        let mut tcont = ManagedEntity::new(CLASS_T_CONT, 0);
+        tcont.set_attr(1, 0x0428u16.to_be_bytes().to_vec());
+        mib.entities.insert((CLASS_T_CONT, 0), tcont);
+        // GEM port network CTP 0xa: port 1126, T-CONT ptr 0, bidirectional.
+        let mut ctp = ManagedEntity::new(CLASS_GEM_PORT_NETWORK_CTP, 0xa);
+        ctp.set_attr(1, 1126u16.to_be_bytes().to_vec());
+        ctp.set_attr(2, vec![0, 0]);
+        ctp.set_attr(3, vec![3]);
+        mib.entities.insert((CLASS_GEM_PORT_NETWORK_CTP, 0xa), ctp);
+        // GEM IW TP 0x20 -> CTP 0xa.
+        let mut iw = ManagedEntity::new(CLASS_GEM_IW_TP, 0x20);
+        iw.set_attr(1, 0x000au16.to_be_bytes().to_vec());
+        mib.entities.insert((CLASS_GEM_IW_TP, 0x20), iw);
+        // 802.1p mapper 0xc: P-bit 0 -> GEM IW TP 0x20.
+        let mut mapper = ManagedEntity::new(CLASS_DOT1P_MAPPER, 0xc);
+        mapper.set_attr(2, 0x0020u16.to_be_bytes().to_vec());
+        mib.entities.insert((CLASS_DOT1P_MAPPER, 0xc), mapper);
+        // VLAN tagging filter 0xc (same instance as the bridge port):
+        // operation 0x10, one entry, TCI 0x0190 (VID 400).
+        let mut tf = ManagedEntity::new(CLASS_VLAN_TAGGING_FILTER, 0xc);
+        tf.set_attr(1, vec![0x01, 0x90]);
+        tf.set_attr(2, vec![0x10]);
+        tf.set_attr(3, vec![1]);
+        mib.entities.insert((CLASS_VLAN_TAGGING_FILTER, 0xc), tf);
+        // MAC bridge port cfg 0xc: tp_type 3 (802.1p mapper), pointer 0xc.
+        let mut bp = ManagedEntity::new(CLASS_MAC_BRIDGE_PORT_CFG, 0xc);
+        bp.set_attr(3, vec![3]);
+        bp.set_attr(4, 0x000cu16.to_be_bytes().to_vec());
+        mib.entities.insert((CLASS_MAC_BRIDGE_PORT_CFG, 0xc), bp);
+
+        let (paths, vlans) = mib.resolve_provisioning();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].alloc_id, 0x0428);
+        assert_eq!(paths[0].gem_id, 1126);
+        assert_eq!(paths[0].outer_vid, 400);
+        assert_eq!(paths[0].pbit_mask, 1); // mapper P-bit 0
+        assert!(!paths[0].multicast);
+        assert!(vlans.unicast.contains(&400));
+    }
+
+    #[test]
+    fn plan_kernel_channels_shared_tcont_moves_to_free_channels() {
+        // All four GEM ports resolve onto the single T-CONT alloc 1064
+        // (Nokia maps several GEM ports onto one T-CONT); PLOAM bound only
+        // ch1 = alloc 1064 and ch2 = alloc 1065 with empty GEM/VID slots.
+        let paths: Vec<ResolvedDataPath> = [(1126u16, 400u16), (1128, 431), (1129, 401), (1130, 461)]
+            .iter()
+            .map(|(gem, vid)| ResolvedDataPath {
+                alloc_id: 1064,
+                gem_id: *gem,
+                outer_vid: *vid,
+                pbit_mask: u8::MAX,
+                multicast: false,
+            })
+            .collect();
+        let kernel = vec![
+            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 0, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+        ];
+        let (plans, deferred) = plan_kernel_channels(&paths, &kernel, true);
+        assert!(!deferred);
+        let got: Vec<(u32, u16, bool)> = plans
+            .iter()
+            .map(|p| (p.channel, p.path.gem_id, p.moved))
+            .collect();
+        // First path keeps the matched channel; the rest move to the lowest
+        // free invalid channels (ch2 stays untouched: valid kernel slot).
+        assert_eq!(
+            got,
+            vec![(1, 1126, false), (3, 1128, true), (4, 1129, true), (5, 1130, true)]
+        );
+
+        // A path already in sync claims its channel and produces no plan.
+        let synced = vec![KernelTcontEntry {
+            channel: 1,
+            alloc_id: 1064,
+            gem_or_llid: 1126,
+            outer_vid: 400,
+            valid: true,
+            tx_packets: 0,
+            tx_bytes: 0,
+            rx_packets: 0,
+            rx_bytes: 0,
+        }];
+        let (plans, deferred) = plan_kernel_channels(&paths[..1], &synced, true);
+        assert!(!deferred);
+        assert!(plans.is_empty());
+
+        // Second pass after the first reconcile programmed all four channels:
+        // the exact slots are recognized as in sync even though ch1 also
+        // matches the alloc_id of every path (idempotent reconcile).
+        let programmed = vec![
+            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 3, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 431, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 4, alloc_id: 1064, gem_or_llid: 1129, outer_vid: 401, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 5, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 461, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+        ];
+        let (plans, deferred) = plan_kernel_channels(&paths, &programmed, true);
+        assert!(!deferred);
+        assert!(plans.is_empty());
+
+        // XG(S)-PON with no matching kernel slot defers cleanly.
+        let (plans, deferred) = plan_kernel_channels(&paths[..1], &[], true);
+        assert!(deferred);
+        assert!(plans.is_empty());
+
+        // GPON without a match allocates sequentially from ch1.
+        let (plans, deferred) = plan_kernel_channels(&paths[..2], &[], false);
+        assert!(!deferred);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].channel, 1);
+        assert_eq!(plans[1].channel, 2);
+        assert!(!plans[0].moved && !plans[1].moved);
+    }
+
+    #[test]
+    fn stale_kernel_channels_retires_unreferenced_data_slots() {
+        // Real-VID paths (pass 2) plus one multicast path; the kernel dump is
+        // the pre-send shape after the buggy first pass: ch3/ch7 carry VID-0
+        // placeholders for GEM 1128/1130, ch2 is the PLOAM Assign_Alloc-ID
+        // slot (gem 0), ch6 is a REPAIR plan target that still holds its old
+        // gem/vid until the SET lands, ch10 carries the multicast GEM port.
+        let paths: Vec<ResolvedDataPath> = [
+            (1126u16, 400u16, false),
+            (1128, 431, false),
+            (1129, 401, false),
+            (1130, 461, false),
+            (2000, 100, true),
+        ]
+        .iter()
+        .map(|(gem, vid, mc)| ResolvedDataPath {
+            alloc_id: 1064,
+            gem_id: *gem,
+            outer_vid: *vid,
+            pbit_mask: u8::MAX,
+            multicast: *mc,
+        })
+        .collect();
+        let kernel = vec![
+            KernelTcontEntry { channel: 1, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 2, alloc_id: 1065, gem_or_llid: 0, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 3, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 4, alloc_id: 1064, gem_or_llid: 1129, outer_vid: 401, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 5, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 461, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 6, alloc_id: 1064, gem_or_llid: 1128, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 7, alloc_id: 1064, gem_or_llid: 1130, outer_vid: 0, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 10, alloc_id: 1064, gem_or_llid: 2000, outer_vid: 100, valid: true, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+            KernelTcontEntry { channel: 12, alloc_id: 1064, gem_or_llid: 1126, outer_vid: 400, valid: false, tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 },
+        ];
+        let plans = vec![
+            ChannelPlan { path: paths[1].clone(), channel: 6, moved: true },
+            ChannelPlan { path: paths[2].clone(), channel: 8, moved: true },
+        ];
+
+        // ch3/ch7 are the stale vid-0 placeholders; ch1/ch4/ch5 are
+        // referenced, ch2 is the gem-0 PLOAM slot, ch6 is a live plan target,
+        // ch10 is referenced by the multicast path, ch12 is already invalid.
+        let stale = stale_kernel_channels(&kernel, &paths, &plans);
+        let stale: Vec<u32> = stale.iter().map(|t| t.channel).collect();
+        assert_eq!(stale, vec![3, 7]);
+
+        // Fully in sync (no plans): ch6 loses its plan-target protection and
+        // is retired too.
+        let stale = stale_kernel_channels(&kernel, &paths, &[]);
+        let stale: Vec<u32> = stale.iter().map(|t| t.channel).collect();
+        assert_eq!(stale, vec![3, 6, 7]);
     }
 }

@@ -366,6 +366,7 @@ return view.extend({
 		o.default = 'loid';
 		o.retain = true;
 		o.value('loid', _('LOID + Password (OMCI Authentication)'));
+		o.value('loidpassword', _('LOID + Password (Dual: OMCI LOID + Registration-ID)'));
 		o.value('password', _('PLOAM Password / Registration-ID Authentication'));
 		addDependsModes(o, [1, 2, 3]);
 
@@ -397,16 +398,18 @@ return view.extend({
 		o.validate = byteLimit(24);
 		addDependsModes(o, [4, 5, 6]);
 		addDependsModes(o, [1, 2, 3], { auth_mode: 'loid' });
+		addDependsModes(o, [1, 2, 3], { auth_mode: 'loidpassword' });
 
 		o = s.taboption('auth', form.Value, 'password', _('LOID Password'));
 		o.password = true;
 		o.rmempty = true;
 		o.retain = true;
 		o.placeholder = _('Optional');
-		o.description = _('LOID password (maximum 12 bytes). Stored locally in /etc/config/airoha-xpon.');
-		o.validate = byteLimit(12);
+		o.description = _('LOID password (maximum 12 bytes for OMCI CTC; up to 36 bytes when used as the XG(S)-PON Registration-ID in loidpassword mode). Stored locally in /etc/config/airoha-xpon.');
+		o.validate = byteLimit(36);
 		addDependsModes(o, [4, 5, 6]);
 		addDependsModes(o, [1, 2, 3], { auth_mode: 'loid' });
+		addDependsModes(o, [1, 2, 3], { auth_mode: 'loidpassword' });
 
 		o = s.taboption('auth', form.Value, 'ploam_password', _('GPON PLOAM Password (10 bytes)'));
 		o.password = true;

@@ -48,10 +48,9 @@ AN7581/AN7583/AN7552 hardware. No board was available in this session.
 | LuCI static checks | agent-side JSON, JS syntax/minify, ucode compile, `msgfmt`, PO msgid set diff | PASS for the six app packages |
 | Device torture modes | M2/M3/M4 on real silicon | NOT RUN — no target hardware |
 
-The OpenWrt build used host `cargo` with the installed musl target
-(`RUST_CARGO=/home/crysister/.cargo/bin/cargo`) because cargo was not in the
-non-interactive OpenWrt PATH. The package Makefile exposes `RUST_CARGO` so a
-build host can point at its Rust installation; the selftest adds
+The OpenWrt build used the `airoha-soc-specs` and `libstd-rust` packages
+through `include/rust-package.mk`, so the toolchain and the musl target
+come from the build tree rather than the host PATH. The selftest adds
 `$HOME/.cargo/bin` when present.
 
 The isolated test tree had the local LuCI feed linked in addition to the

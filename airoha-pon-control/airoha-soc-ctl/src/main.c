@@ -188,6 +188,8 @@ static int get_attr_string(const uint8_t *attrs, size_t len, uint16_t type, char
 	return airoha_nl_attr_get_string(&attr, out, cap);
 }
 
+static int resolve_family_optional(struct airoha_nl *nl, const char *name, uint16_t *family);
+
 static int resolve_family_checked(struct airoha_nl *nl, const char *name, uint16_t *family)
 {
 	int rc = airoha_nl_resolve_family(nl, name, family);
@@ -816,9 +818,15 @@ static int cmd_xpon_auth(void)
 
 struct tcont_record {
 	uint32_t tcont;
+	uint32_t alloc_id;
 	uint32_t gem_or_llid;
 	uint32_t outer_vid;
 	uint8_t valid;
+	uint8_t hw_ch;
+	uint64_t tx_packets;
+	uint64_t tx_bytes;
+	uint64_t rx_packets;
+	uint64_t rx_bytes;
 	int have_tcont;
 };
 
@@ -851,6 +859,12 @@ static int tconts_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 			out->records[out->current].have_tcont = 1;
 			rc = airoha_nl_attr_get_u32(&attr, &out->records[out->current].tcont);
 			break;
+		case AIROHA_XPON_A_ALLOC_ID:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u32(&attr,
+						    &out->records[out->current].alloc_id);
+			break;
 		case AIROHA_XPON_A_GEM_OR_LLID:
 			if (out->current < 0)
 				goto malformed;
@@ -867,6 +881,35 @@ static int tconts_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 			if (out->current < 0)
 				goto malformed;
 			rc = airoha_nl_attr_get_u8(&attr, &out->records[out->current].valid);
+			break;
+		case AIROHA_XPON_A_HW_CH:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u8(&attr, &out->records[out->current].hw_ch);
+			break;
+		case AIROHA_XPON_A_TX_PACKETS:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u64(&attr,
+						    &out->records[out->current].tx_packets);
+			break;
+		case AIROHA_XPON_A_TX_BYTES:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u64(&attr,
+						    &out->records[out->current].tx_bytes);
+			break;
+		case AIROHA_XPON_A_RX_PACKETS:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u64(&attr,
+						    &out->records[out->current].rx_packets);
+			break;
+		case AIROHA_XPON_A_RX_BYTES:
+			if (out->current < 0)
+				goto malformed;
+			rc = airoha_nl_attr_get_u64(&attr,
+						    &out->records[out->current].rx_bytes);
 			break;
 		default:
 			rc = 0;
@@ -916,20 +959,30 @@ static int cmd_xpon_tconts(void)
 
 			if (i != 0)
 				putchar(',');
-			printf("{\"tcont\":%" PRIu32 ",\"gem_or_llid\":%" PRIu32
-			       ",\"outer_vid\":%" PRIu32 ",\"valid\":%s}",
-			       r->tcont, r->gem_or_llid, r->outer_vid,
-			       r->valid ? "true" : "false");
+			printf("{\"tcont\":%" PRIu32 ",\"alloc_id\":%" PRIu32
+			       ",\"gem_or_llid\":%" PRIu32 ",\"outer_vid\":%" PRIu32
+			       ",\"valid\":%s,\"hw_ch\":%" PRIu8
+			       ",\"tx_packets\":%" PRIu64 ",\"tx_bytes\":%" PRIu64
+			       ",\"rx_packets\":%" PRIu64 ",\"rx_bytes\":%" PRIu64 "}",
+			       r->tcont, r->alloc_id, r->gem_or_llid, r->outer_vid,
+			       r->valid ? "true" : "false", r->hw_ch,
+			       r->tx_packets, r->tx_bytes,
+			       r->rx_packets, r->rx_bytes);
 		}
 		fputs("]}\n", stdout);
 	} else {
-		printf("T-CONT  GEM/LLID  Outer-VID  Valid\n");
+		printf("T-CONT  Alloc-ID  GEM/LLID  Outer-VID  Valid  HW-Ch  TX pkts  TX bytes  RX pkts  RX bytes\n");
 		for (i = 0; i < result.count; i++) {
 			const struct tcont_record *r = &result.records[i];
 
-			printf("%6" PRIu32 "  %8" PRIu32 "  %9" PRIu32 "  %s\n",
-			       r->tcont, r->gem_or_llid, r->outer_vid,
-			       r->valid ? "yes" : "no");
+			printf("%6" PRIu32 "  %8" PRIu32 "  %8" PRIu32
+			       "  %9" PRIu32 "  %-5s  %5" PRIu8
+			       "  %8" PRIu64 "  %10" PRIu64
+			       "  %8" PRIu64 "  %10" PRIu64 "\n",
+			       r->tcont, r->alloc_id, r->gem_or_llid, r->outer_vid,
+			       r->valid ? "yes" : "no", r->hw_ch,
+			       r->tx_packets, r->tx_bytes,
+			       r->rx_packets, r->rx_bytes);
 		}
 		if (result.count == 0)
 			puts("(no T-CONT records reported)");
@@ -1580,27 +1633,36 @@ static int cmd_npu_status(void)
 	size_t i;
 	int rc;
 	bool npu_present = true;
+	bool family_absent = false;
 
 	rc = airoha_nl_open(&nl);
 	if (rc < 0)
 		return read_error(&nl, "netlink open");
-	if (airoha_nl_resolve_family(&nl, AIROHA_NL_NPU_FAMILY, &family) < 0) {
+	rc = resolve_family_optional(&nl, AIROHA_NL_NPU_FAMILY, &family);
+	if (rc == -ENOENT) {
+		npu_present = false;
+		family_absent = true;
+		rc = 0;
+	} else if (rc < 0) {
 		read_error(&nl, "resolve " AIROHA_NL_NPU_FAMILY);
 		airoha_nl_close(&nl);
 		return 1;
 	}
 	memset(&result, 0, sizeof(result));
 
-	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_HARTS, AIROHA_NL_VERSION, NLM_F_DUMP);
-	rc = airoha_nl_transact(&nl, &msg, npu_hart_cb, &result);
-	if (rc == -ENODEV) {
-		npu_present = false;
-		result.count = 0;
-		rc = 0;
-	} else if (rc < 0) {
-		read_error(&nl, "GET_HARTS");
-		airoha_nl_close(&nl);
-		return 1;
+	if (npu_present) {
+		airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_HARTS,
+				   AIROHA_NL_VERSION, NLM_F_DUMP);
+		rc = airoha_nl_transact(&nl, &msg, npu_hart_cb, &result);
+		if (rc == -ENODEV) {
+			npu_present = false;
+			result.count = 0;
+			rc = 0;
+		} else if (rc < 0) {
+			read_error(&nl, "GET_HARTS");
+			airoha_nl_close(&nl);
+			return 1;
+		}
 	}
 	if (npu_present) {
 		airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_MAILBOX_STATS,
@@ -1628,6 +1690,8 @@ static int cmd_npu_status(void)
 
 	if (g_json) {
 		printf("{\"ready_magic\":%" PRIu32, result.ready_magic);
+		printf(",\"family\":\"%s\"", AIROHA_NL_NPU_FAMILY);
+		printf(",\"present\":%s", npu_present ? "true" : "false");
 		if (result.have_wifi_profile)
 			printf(",\"wifi_profile\":%" PRIu32, result.wifi_profile);
 		else
@@ -1660,7 +1724,9 @@ static int cmd_npu_status(void)
 		}
 		fputs("]}\n", stdout);
 	} else {
-		if (!npu_present)
+		if (family_absent)
+			puts("NPU: absent (airoha_npu netlink family not registered)");
+		else if (!npu_present)
 			puts("NPU: absent (no active harts)");
 		printf("NPU firmware ready magic: 0x%08" PRIx32 " (%" PRIu32 ")\n",
 		       result.ready_magic, result.ready_magic);
@@ -1812,26 +1878,33 @@ static int cmd_npu_app_stats(void)
 	uint16_t family;
 	size_t i;
 	int rc;
+	bool npu_present = true;
 
 	rc = airoha_nl_open(&nl);
 	if (rc < 0)
 		return read_error(&nl, "netlink open");
-	if (airoha_nl_resolve_family(&nl, AIROHA_NL_NPU_FAMILY, &family) < 0) {
+	rc = resolve_family_optional(&nl, AIROHA_NL_NPU_FAMILY, &family);
+	if (rc == -ENOENT) {
+		npu_present = false;
+		rc = 0;
+	} else if (rc < 0) {
 		read_error(&nl, "resolve " AIROHA_NL_NPU_FAMILY);
 		airoha_nl_close(&nl);
 		return 1;
 	}
 	memset(&result, 0, sizeof(result));
-	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_APP_STATS,
-			   AIROHA_NL_VERSION, NLM_F_DUMP);
-	rc = airoha_nl_transact(&nl, &msg, npu_app_stats_cb, &result);
-	airoha_nl_close(&nl);
-	if (rc == -ENODEV) {
-		result.count = 0;
-		rc = 0;
-	} else if (rc < 0) {
-		return read_error(&nl, "GET_APP_STATS");
+	if (npu_present) {
+		airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_APP_STATS,
+				   AIROHA_NL_VERSION, NLM_F_DUMP);
+		rc = airoha_nl_transact(&nl, &msg, npu_app_stats_cb, &result);
+		if (rc == -ENODEV) {
+			result.count = 0;
+			rc = 0;
+		} else if (rc < 0) {
+			return read_error(&nl, "GET_APP_STATS");
+		}
 	}
+	airoha_nl_close(&nl);
 
 	if (g_json) {
 		fputs("{\"apps\":[", stdout);
@@ -2123,6 +2196,37 @@ static int open_family(struct airoha_nl *nl, const char *family, uint16_t *id)
 	rc = airoha_nl_resolve_family(nl, family, id);
 	if (rc < 0)
 		return rc;
+	return 0;
+}
+
+/* Control commands for a family that a kernel module owns must not leak the
+ * raw "-ENOENT" of a bare NLMSG_ERROR; say so in words instead. */
+static int control_family_fail(struct airoha_nl *nl, int rc)
+{
+	if (rc == -ENOENT)
+		return control_fail("npu netlink unavailable: the %s family is not "
+				    "registered (is kmod-airoha-npu loaded?)",
+				    AIROHA_NL_NPU_FAMILY);
+	return control_fail("npu netlink unavailable: %s", airoha_nl_error(nl));
+}
+
+/*
+ * Resolve a family that an optional kernel module owns.  `kmod-airoha-npu`
+ * registers `airoha_npu` from npu_probe(), so a board without it leaves the
+ * family unregistered and nlctrl answers GETFAMILY with a bare
+ * NLMSG_ERROR{-ENOENT} that no extack enriches.  An absent family carries the
+ * same meaning as the -ENODEV the dumpit handlers already return, so the read
+ * commands degrade to an empty NPU table instead of failing.
+ */
+static int resolve_family_optional(struct airoha_nl *nl, const char *name, uint16_t *family)
+{
+	int rc = airoha_nl_resolve_family(nl, name, family);
+
+	if (rc < 0) {
+		airoha_nl_seterror(nl, "the %s netlink family is not registered "
+				   "(is the owning kernel module loaded?)", name);
+		return rc;
+	}
 	return 0;
 }
 
@@ -2581,7 +2685,7 @@ static int cmd_npu_set_role(int argc, char **argv)
 		return control_fail("usage: npu set-role <hart 0..7> <role 0..11|name>");
 	rc = open_family(&nl, AIROHA_NL_NPU_FAMILY, &family);
 	if (rc < 0)
-		return control_fail("npu netlink unavailable: %s", airoha_nl_error(&nl));
+		return control_family_fail(&nl, rc);
 	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_SET_ROLE, AIROHA_NL_VERSION, 0);
 	airoha_nl_put_u32(&msg, AIROHA_NPU_A_HART, hart);
 	airoha_nl_put_u32(&msg, AIROHA_NPU_A_ROLE, role);
@@ -2607,7 +2711,7 @@ static int cmd_npu_reset(int argc, char **argv)
 		return control_fail("usage: npu reset <hart 0..7>");
 	rc = open_family(&nl, AIROHA_NL_NPU_FAMILY, &family);
 	if (rc < 0)
-		return control_fail("npu netlink unavailable: %s", airoha_nl_error(&nl));
+		return control_family_fail(&nl, rc);
 	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_RESET_HART, AIROHA_NL_VERSION, 0);
 	airoha_nl_put_u32(&msg, AIROHA_NPU_A_HART, hart);
 	rc = airoha_nl_transact(&nl, &msg, NULL, NULL);
@@ -2634,7 +2738,7 @@ static int cmd_npu_set_power(int argc, char **argv)
 	on = (uint8_t)value;
 	rc = open_family(&nl, AIROHA_NL_NPU_FAMILY, &family);
 	if (rc < 0)
-		return control_fail("npu netlink unavailable: %s", airoha_nl_error(&nl));
+		return control_family_fail(&nl, rc);
 	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_SET_POWER, AIROHA_NL_VERSION, 0);
 	airoha_nl_put_u32(&msg, AIROHA_NPU_A_HART, hart);
 	airoha_nl_put_u8(&msg, AIROHA_NPU_A_CLOCK_ON, on);

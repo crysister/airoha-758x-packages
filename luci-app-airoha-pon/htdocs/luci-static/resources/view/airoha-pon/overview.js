@@ -262,6 +262,7 @@ return view.extend({
 			var tbl = rows.length
 				? ahui.table([
 					{ key: 'tcont', label: _('T-CONT'), numeric: true },
+					{ key: 'alloc', label: _('Alloc-ID'), numeric: true },
 					{ key: 'gem', label: _('GEM / LLID'), numeric: true },
 					{ key: 'vid', label: _('Outer VID'), numeric: true },
 					{ key: 'valid', label: _('State') },
@@ -272,6 +273,7 @@ return view.extend({
 				], rows.map(function(r) {
 					return {
 						tcont: fmtInt(r.tcont),
+						alloc: isNum(r.alloc) ? fmtInt(r.alloc) : '-',
 						gem: fmtInt(r.gem),
 						vid: fmtInt(r.vid),
 						valid: typeof r.valid === 'boolean'

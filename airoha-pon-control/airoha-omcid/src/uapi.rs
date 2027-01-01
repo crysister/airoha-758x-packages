@@ -79,6 +79,8 @@ pub const XPON_A_FACTORY_MAC: u16 = 34;
 pub const XPON_A_ONU_MAC_OVERRIDE: u16 = 35;
 pub const XPON_A_RX_POWER_01UW: u16 = 36;
 pub const XPON_A_TX_POWER_01UW: u16 = 37;
+pub const XPON_A_PBIT: u16 = 38;
+pub const XPON_A_HW_CH: u16 = 39;
 
 // xPON events.
 pub const XPON_EVENT_LINE_UP: u32 = 1;

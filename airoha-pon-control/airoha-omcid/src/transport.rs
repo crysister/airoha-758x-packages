@@ -96,9 +96,17 @@ fn mac_of(netdev: &str) -> Result<[u8; 6], Error> {
     Ok(mac)
 }
 
+/// Baseline PDU length as delivered by the XG(S)-PON hardware when the
+/// trailing 4-octet CRC32 is stripped (48 - 4).  The CPCS-SDU length field
+/// 0x0028 at octets 42-43 is intact and anchors the reconstruction.
+const BASELINE_NO_CRC_LEN: usize = 44;
+
 /// Extract and trim an OMCI PDU from an Ethernet frame on the OMCC netdev.
 /// Ethernet padding is removed using the baseline fixed length or the
-/// extended message content-length field.
+/// extended message content-length field.  The XG(S)-PON QDMA delivery path
+/// may strip the trailing 4-octet CRC32 from both message formats; a frame
+/// that is exactly 4 octets short of the declared length is accepted and the
+/// CRC is recomputed so downstream decoding sees a full-length PDU.
 pub fn extract_omci_pdu(frame: &[u8]) -> Result<Vec<u8>, Error> {
     if frame.len() < 14 {
         return Err(Error::Protocol("Ethernet frame shorter than 14 bytes".into()));
@@ -113,12 +121,22 @@ pub fn extract_omci_pdu(frame: &[u8]) -> Result<Vec<u8>, Error> {
     if payload.len() < 14 {
         return Err(Error::Protocol("OMCI payload shorter than 14 bytes".into()));
     }
-    let pdu_len = match payload[3] {
+    let pdu = match payload[3] {
         omci::DEVICE_ID_BASELINE => {
-            if payload.len() < omci::BASELINE_LEN {
+            if payload.len() >= omci::BASELINE_LEN {
+                payload[..omci::BASELINE_LEN].to_vec()
+            } else if payload.len() >= BASELINE_NO_CRC_LEN
+                && u16::from_be_bytes([payload[42], payload[43]]) == 0x0028
+            {
+                // CRC-stripped delivery: header + content + CPCS-SDU length,
+                // with the 4-octet CRC32 removed by the hardware.
+                let mut pdu = payload[..BASELINE_NO_CRC_LEN].to_vec();
+                let crc = omci::crc32_ieee(&pdu);
+                pdu.extend_from_slice(&crc.to_be_bytes());
+                pdu
+            } else {
                 return Err(Error::Protocol("truncated OMCI baseline frame".into()));
             }
-            omci::BASELINE_LEN
         }
         omci::DEVICE_ID_EXTENDED => {
             let content_len = u16::from_be_bytes([payload[8], payload[9]]) as usize;
@@ -129,16 +147,23 @@ pub fn extract_omci_pdu(frame: &[u8]) -> Result<Vec<u8>, Error> {
             if total > omci::EXTENDED_MAX_LEN {
                 return Err(Error::Protocol("OMCI extended PDU exceeds 1980 bytes".into()));
             }
-            if payload.len() < total {
+            if payload.len() >= total {
+                payload[..total].to_vec()
+            } else if payload.len() + 4 == total {
+                // CRC-stripped delivery, same as the baseline case above.
+                let mut pdu = payload.to_vec();
+                let crc = omci::crc32_ieee(&pdu);
+                pdu.extend_from_slice(&crc.to_be_bytes());
+                pdu
+            } else {
                 return Err(Error::Protocol("truncated OMCI extended frame".into()));
             }
-            total
         }
         other => {
             return Err(Error::Protocol(format!("unknown OMCI device identifier 0x{other:02x}")));
         }
     };
-    Ok(payload[..pdu_len].to_vec())
+    Ok(pdu)
 }
 
 pub trait OmciTransport {
@@ -362,6 +387,46 @@ mod tests {
             frame.push(0);
         }
         assert_eq!(extract_omci_pdu(&frame).unwrap(), pdu);
+    }
+
+    #[test]
+    fn accepts_baseline_pdu_with_stripped_crc() {
+        let msg = omci::OmciMessage::get(301, 0, 0x22, 0x8001);
+        let pdu = msg.encode().unwrap();
+        assert_eq!(pdu.len(), omci::BASELINE_LEN);
+        // Simulate the XG(S)-PON QDMA delivery that strips the CRC32.
+        let frame = ethernet(&pdu[..BASELINE_NO_CRC_LEN]);
+        let extracted = extract_omci_pdu(&frame).unwrap();
+        assert_eq!(extracted.len(), omci::BASELINE_LEN);
+        assert_eq!(
+            &extracted[..BASELINE_NO_CRC_LEN],
+            &pdu[..BASELINE_NO_CRC_LEN]
+        );
+        let decoded = omci::OmciMessage::decode(&extracted).unwrap();
+        assert_eq!(decoded.transaction_id, msg.transaction_id);
+        assert!(omci::OmciMessage::integrity_valid(&extracted));
+
+        // Without the 0x0028 CPCS-SDU length anchor the frame stays rejected.
+        let mut bad = pdu[..BASELINE_NO_CRC_LEN].to_vec();
+        bad[43] = 0x27;
+        let frame = ethernet(&bad);
+        assert!(extract_omci_pdu(&frame).is_err());
+    }
+
+    #[test]
+    fn accepts_extended_pdu_with_stripped_crc() {
+        let mut msg = omci::OmciMessage::get(302, 1, 0x23, 0x0401);
+        msg.extended = true;
+        msg.device_id = omci::DEVICE_ID_EXTENDED;
+        msg.content = vec![0x22; 40];
+        let pdu = msg.encode().unwrap();
+        let frame = ethernet(&pdu[..pdu.len() - 4]);
+        let extracted = extract_omci_pdu(&frame).unwrap();
+        assert_eq!(extracted, pdu);
+        let decoded = omci::OmciMessage::decode(&extracted).unwrap();
+        assert!(decoded.extended);
+        assert_eq!(decoded.content.len(), 40);
+        assert!(omci::OmciMessage::integrity_valid(&extracted));
     }
 
     #[test]

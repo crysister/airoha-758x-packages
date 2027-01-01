@@ -61,6 +61,7 @@ static const struct nla_policy airoha_xpon_policy[AIROHA_XPON_A_MAX + 1] = {
 	[AIROHA_XPON_A_ONU_MAC_OVERRIDE] = { .type = NLA_U8 },
 	[AIROHA_XPON_A_RX_POWER_01UW] = { .type = NLA_U32 },
 	[AIROHA_XPON_A_TX_POWER_01UW] = { .type = NLA_U32 },
+	[AIROHA_XPON_A_PBIT] = { .type = NLA_U8 },
 };
 
 static const struct genl_multicast_group airoha_xpon_mcgrps[] = {
@@ -409,10 +410,20 @@ static int xpon_nl_get_tconts(struct sk_buff *skb, struct genl_info *info)
 		return -ENOMEM;
 	for (i = 0; i < 32; i++) {
 		if (nla_put_u32(msg, AIROHA_XPON_A_TCONT, t[i].channel) ||
+		    nla_put_u32(msg, AIROHA_XPON_A_ALLOC_ID, t[i].alloc_id) ||
 		    nla_put_u32(msg, AIROHA_XPON_A_GEM_OR_LLID,
 				t[i].gem_or_llid) ||
 		    nla_put_u32(msg, AIROHA_XPON_A_OUTER_VID, t[i].outer_vid) ||
-		    nla_put_u8(msg, AIROHA_XPON_A_TCONT_VALID, t[i].valid)) {
+		    nla_put_u8(msg, AIROHA_XPON_A_TCONT_VALID, t[i].valid) ||
+		    nla_put_u8(msg, AIROHA_XPON_A_HW_CH, t[i].hw_ch) ||
+		    nla_put(msg, AIROHA_XPON_A_TX_PACKETS,
+			    sizeof(t[i].tx_packets), &t[i].tx_packets) ||
+		    nla_put(msg, AIROHA_XPON_A_TX_BYTES,
+			    sizeof(t[i].tx_bytes), &t[i].tx_bytes) ||
+		    nla_put(msg, AIROHA_XPON_A_RX_PACKETS,
+			    sizeof(t[i].rx_packets), &t[i].rx_packets) ||
+		    nla_put(msg, AIROHA_XPON_A_RX_BYTES,
+			    sizeof(t[i].rx_bytes), &t[i].rx_bytes)) {
 			nlmsg_free(msg);
 			return -EMSGSIZE;
 		}
@@ -619,6 +630,7 @@ static int xpon_nl_set_tcont(struct sk_buff *skb, struct genl_info *info)
 	void *hdr;
 	u32 ch, alloc_id = 0, gem = 0, vid = 0;
 	u8 valid = 1;
+	u8 pbit = 0xff;
 	int ret;
 
 	if (!info->attrs[AIROHA_XPON_A_TCONT]) {
@@ -640,6 +652,8 @@ static int xpon_nl_set_tcont(struct sk_buff *skb, struct genl_info *info)
 		alloc_id = gem;
 	if (info->attrs[AIROHA_XPON_A_OUTER_VID])
 		vid = nla_get_u32(info->attrs[AIROHA_XPON_A_OUTER_VID]);
+	if (info->attrs[AIROHA_XPON_A_PBIT])
+		pbit = nla_get_u8(info->attrs[AIROHA_XPON_A_PBIT]);
 	if (gem > 0xffffU || alloc_id > 0xffffU || vid > 0x0fffU)
 		return -EINVAL;
 
@@ -650,7 +664,7 @@ static int xpon_nl_set_tcont(struct sk_buff *skb, struct genl_info *info)
 		return -ENODEV;
 	}
 	ret = xpon_tcont_bind(p, (u8)ch, (u16)alloc_id, (u16)gem, (u16)vid,
-			      valid != 0);
+			      pbit, valid != 0);
 	airoha_xpon_dev_release();
 	if (ret) {
 		xpon_nl_errno(info, ret);

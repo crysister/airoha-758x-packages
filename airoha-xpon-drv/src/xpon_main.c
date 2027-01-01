@@ -99,6 +99,27 @@ MODULE_PARM_DESC(epon_wedge_sec,
 #define XPON_XG_MBI_HEALTHY_CLEAR_JIFFIES	(30UL * HZ)
 #define XPON_XG_TX_RESYNC_COOLDOWN_JIFFIES	(1UL * HZ)
 
+/* O5 operational-window sampler: read the XG MAC TX/FIFO state on demand. */
+#define XPON_O5_WINDOW_SAMPLES	24
+struct xgpon_o5_sample {
+	u32 fifo_avail;
+	u32 tx_ploamu;
+	u32 ack_ploamu;
+	u32 burst;
+	u32 rx_ploamd;
+	u32 tx_err;
+	u32 resync;
+	u32 act_st;
+	u32 cap;
+	u32 int_status;
+};
+static struct xgpon_o5_sample xg_o5_win[XPON_O5_WINDOW_SAMPLES];
+static unsigned int xg_o5_win_n;
+static unsigned int xg_o5_win_wr;
+static bool xg_o5_win_full;
+static unsigned long xg_o5_win_start_ms;
+static bool xg_o5_win_active;
+
 static bool xpon_bus_has_gdm2_recovery(const struct airoha_xpon_dev *p)
 {
 	return p && p->bus &&
@@ -286,6 +307,27 @@ static void xpon_frontend_unprepare(struct airoha_xpon_dev *p)
 		f->ops->set_tx_enable(f, false);
 	if (f->ops->unprepare)
 		f->ops->unprepare(f);
+}
+
+/*
+ * XG(S)-PON upstream burst-gate control. The frontend opens its gate
+ * during prepare for its own TX-path bring-up; XG(S)-PON parks it again
+ * at MAC init and reopens it only once the OLT profile and activation
+ * keys are live, mirroring the disarm/try-arm-upstream behaviour.
+ */
+void xpon_xg_frontend_tx_unlocked(struct airoha_xpon_dev *p, bool enable)
+{
+	struct airoha_pon_frontend *f = p->frontend;
+	int ret;
+
+	if (!f || !f->ops->set_tx_enable)
+		return;
+
+	ret = f->ops->set_tx_enable(f, enable);
+	if (ret)
+		dev_warn_ratelimited(p->dev,
+			"failed to %s upstream burst gate: %d\n",
+			enable ? "enable" : "disable", ret);
 }
 
 int xpon_bosa_telemetry_01uw(struct airoha_xpon_dev *p,
@@ -514,7 +556,9 @@ static int xpon_dp_resolve_egress(const struct net_device *wan_dev,
 		return -ENOENT;
 	}
 	out->gem_or_llid = READ_ONCE(p->tconts[chosen].gem_or_llid);
-	out->tcont_channel = (u8)chosen;
+	out->tcont_channel = READ_ONCE(p->tconts[chosen].hw_ch);
+	if (!out->tcont_channel)
+		out->tcont_channel = (u8)chosen;
 	out->default_qid = READ_ONCE(p->tconts[chosen].default_qid) & 0x7;
 	out->ani_vid = READ_ONCE(p->tconts[chosen].outer_vid);
 	out->ani_tpid = READ_ONCE(p->tconts[chosen].ani_tpid) ?
@@ -705,7 +749,7 @@ int xpon_auth_set(struct airoha_xpon_dev *p,
 			       upd->reg_id_len);
 		p->auth.reg_id_len = (u8)upd->reg_id_len;
 		if (xpon_mode_is_xg(p->mode))
-			xpon_xg_program_identity_unlocked(p);
+			xpon_xg_program_identity_rederive_unlocked(p);
 	}
 	if (upd->have_serial) {
 		u8 sn[AIROHA_NL_SERIAL_NUMBER_LEN] = { 0 };
@@ -719,7 +763,7 @@ int xpon_auth_set(struct airoha_xpon_dev *p,
 			memcpy(p->auth.serial, sn, sizeof(p->auth.serial));
 
 		if (xpon_mode_is_xg(p->mode)) {
-			xpon_xg_program_identity_unlocked(p);
+			xpon_xg_program_identity_rederive_unlocked(p);
 		} else if (xpon_has_serial(p)) {
 			xpon_program_sn_unlocked(p);
 		} else if (p->mode == AIROHA_PON_GPON) {
@@ -731,13 +775,47 @@ int xpon_auth_set(struct airoha_xpon_dev *p,
 		p->auth.reg_id = upd->reg_id;
 	if (upd->vendor)
 		strscpy(p->auth.vendor, upd->vendor, sizeof(p->auth.vendor));
+
+	/*
+	 * LOID+Password (dual-factor) authentication: when no explicit
+	 * credential bytes were supplied, derive them from the password
+	 * string -- the G.984.3 PLOAM Password field (first 10 bytes) for
+	 * GPON and the 36-byte Registration-ID (zero padded) for
+	 * XG(S)-PON.  An explicit non-empty PLOAM_PASSWORD / REG_ID_BYTES
+	 * attribute always wins over the derived value.
+	 */
+	if (p->auth.password[0]) {
+		size_t plen = strnlen(p->auth.password,
+				      sizeof(p->auth.password) - 1);
+
+		if (p->auth.ploam_password_len == 0) {
+			size_t n = min(plen,
+				       (size_t)AIROHA_NL_PLOAM_PASSWORD_LEN);
+
+			memset(p->auth.ploam_password, 0,
+			       sizeof(p->auth.ploam_password));
+			memcpy(p->auth.ploam_password, p->auth.password, n);
+			p->auth.ploam_password_len = (u8)n;
+		}
+		if (p->auth.reg_id_len == 0) {
+			size_t n = min(plen, (size_t)AIROHA_NL_REG_ID_LEN);
+
+			memset(p->auth.reg_id_bytes, 0,
+			       sizeof(p->auth.reg_id_bytes));
+			memcpy(p->auth.reg_id_bytes, p->auth.password, n);
+			p->auth.reg_id_len = (u8)n;
+			if (xpon_mode_is_xg(p->mode))
+				xpon_xg_program_identity_rederive_unlocked(p);
+		}
+	}
+
 	p->auth.valid = xpon_auth_has_data_locked(p);
 	mutex_unlock(&p->lock);
 	return 0;
 }
 
 int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
-		    u16 gem_or_llid, u16 outer_vid, bool valid)
+		    u16 gem_or_llid, u16 outer_vid, u8 pbit, bool valid)
 {
 	bool is_itu;
 	int ret = 0;
@@ -761,12 +839,14 @@ int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
 	/*
 	 * On GPON / XG(S)-PON, hardware T-CONT 0 holds the default OMCC
 	 * (alloc_id == onu_id). Map data Alloc-IDs into the existing PLOAM-
-	 * assigned slot (1..31) or allocate a free non-zero slot instead of
-	 * clobbering OMCC slot 0.
+	 * assigned slot (1..31) or a free non-zero slot only when the requested
+	 * channel cannot carry the path (see divert below); several GEM ports
+	 * may share ONE Alloc-ID and each keeps its own slot.
 	 */
 	if (is_itu && alloc_id != 0) {
 		u32 i;
 		int match = -1, free_slot = -1;
+		bool divert;
 
 		for (i = 1; i < 32; i++) {
 			if (READ_ONCE(p->tconts[i].valid) &&
@@ -777,19 +857,32 @@ int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
 			if (!READ_ONCE(p->tconts[i].valid) && free_slot < 0)
 				free_slot = (int)i;
 		}
-		if (match >= 0) {
-			ch = (u8)match;
-		} else if (ch == 0 && p->onu_id != 0 &&
-			   p->onu_id != XPON_XG_BROADCAST_ONU_ID &&
-			   alloc_id != p->onu_id && free_slot >= 0) {
-			ch = (u8)free_slot;
+		/*
+		 * Only divert when the requested channel cannot carry the path:
+		 * ch 0 (OMCC shadow) or a slot claimed by a DIFFERENT Alloc-ID.
+		 * A free or in-sync channel is honored as-is -- unconditionally
+		 * remapping to the Alloc-ID match would collapse every path of a
+		 * shared allocation onto one slot and the last SET_TCONT would
+		 * overwrite the earlier gem/vid bindings.
+		 */
+		divert = (ch == 0) ||
+			 (ch < 32 && READ_ONCE(p->tconts[ch].valid) &&
+			  READ_ONCE(p->tconts[ch].alloc_id) != alloc_id);
+		if (divert) {
+			if (match >= 0) {
+				ch = (u8)match;
+			} else if (ch == 0 && p->onu_id != 0 &&
+				   p->onu_id != XPON_XG_BROADCAST_ONU_ID &&
+				   alloc_id != p->onu_id && free_slot >= 0) {
+				ch = (u8)free_slot;
+			}
 		}
 	}
 
 	p->tconts[ch].alloc_id = alloc_id;
 	p->tconts[ch].gem_or_llid = gem_or_llid;
 	p->tconts[ch].outer_vid = outer_vid;
-	p->tconts[ch].pbit_override = 0xff;
+	p->tconts[ch].pbit_override = pbit;
 	p->tconts[ch].ani_tpid = 0x8100;
 	if (p->mode != AIROHA_PON_OFF) {
 		ret = xpon_tcont_hw_write_unlocked(p, ch, alloc_id,
@@ -865,12 +958,20 @@ int xpon_tconts_get(struct airoha_xpon_dev *p,
 	int i;
 
 	mutex_lock(&p->lock);
+	spin_lock(&p->mib_lock);
 	for (i = 0; i < 32; i++) {
 		out[i].channel = i;
+		out[i].alloc_id = p->tconts[i].alloc_id;
 		out[i].gem_or_llid = p->tconts[i].gem_or_llid;
 		out[i].outer_vid = p->tconts[i].outer_vid;
 		out[i].valid = p->tconts[i].valid ? 1 : 0;
+		out[i].hw_ch = p->tconts[i].hw_ch;
+		out[i].tx_packets = p->tcont_stats.tx_packets[i];
+		out[i].tx_bytes = p->tcont_stats.tx_bytes[i];
+		out[i].rx_packets = p->tcont_stats.rx_packets[i];
+		out[i].rx_bytes = p->tcont_stats.rx_bytes[i];
 	}
+	spin_unlock(&p->mib_lock);
 	mutex_unlock(&p->lock);
 	return 0;
 }
@@ -1113,8 +1214,15 @@ static int xpon_ploam_assign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
 
 static int xpon_ploam_deassign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
 {
-	int ch, ret;
+	int ch, ret = -ENOENT;
 
+	/*
+	 * Every software slot sharing the Alloc-ID goes: a T-CONT profile
+	 * with several GEM ports keeps one sibling slot per GEM port, and
+	 * Deactivate_TCONT/Serial_Number retires the whole group.  Each
+	 * retirement promotes the next surviving sibling onto the hardware
+	 * entry, so the last one leaves it invalid.
+	 */
 	for (ch = 0; ch < 32; ch++) {
 		if (!READ_ONCE(p->tconts[ch].valid) ||
 		    READ_ONCE(p->tconts[ch].alloc_id) != alloc_id)
@@ -1124,9 +1232,9 @@ static int xpon_ploam_deassign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
 			return ret;
 		xpon_netlink_event(p, AIROHA_XPON_EVENT_TCONT_RETIRED, ch,
 				   alloc_id);
-		return 0;
+		ret = 0;
 	}
-	return -ENOENT;
+	return ret;
 }
 
 /*
@@ -1686,45 +1794,16 @@ static void xpon_handle_epon(struct airoha_xpon_dev *p, u32 status, u32 status2,
 
 static void xpon_xg_tx_resync_unlocked(struct airoha_xpon_dev *p)
 {
-	void __iomem *stop_reg = p->xgpon + XPON_XG_MBI_MPI_STOP_V2;
 	unsigned long now = jiffies;
-	u32 prof_vld, val;
 
 	if (p->xg_last_tx_resync &&
 	    time_before(now, p->xg_last_tx_resync +
 			     XPON_XG_TX_RESYNC_COOLDOWN_JIFFIES))
 		return;
 
-	prof_vld = readl(p->xgpon + XPON_XG_US_PROF_VLD);
-	writel(prof_vld & ~XPON_XG_US_PROF_VLD_MASK,
-	       p->xgpon + XPON_XG_US_PROF_VLD);
-
-	val = readl(stop_reg);
-	writel(val | XPON_MBI_TX_STOP, stop_reg);
-	readl_poll_timeout(stop_reg, val, val & XPON_XG_MBI_TX_STOP_DONE,
-			   10, 2000);
-
-	val = readl(stop_reg);
-	writel(val | XPON_MPI_TX_STOP, stop_reg);
-	readl_poll_timeout(stop_reg, val, val & XPON_MPI_TX_STOP_DONE,
-			   10, 2000);
-
-	writel(p->xg_eqd, p->xgpon + XPON_XG_EQD);
-	val = readl(p->xgpon + XPON_XG_DBG_RESYNC);
-	writel(val | XPON_XG_DBG_RESYNC_EN | XPON_XG_DBG_RESYNC_START,
-	       p->xgpon + XPON_XG_DBG_RESYNC);
-	readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC, val,
-			   val & XPON_XG_DBG_TX_SYNC_RDY, 10, 2000);
-
-	val = readl(stop_reg);
-	writel(val & ~XPON_MPI_TX_STOP, stop_reg);
-	readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC, val,
-			   val & XPON_XG_DBG_TX_SYNC_RDY, 5, 200);
-
-	val = readl(stop_reg);
-	writel(val & ~XPON_MBI_TX_STOP, stop_reg);
-	writel(prof_vld, p->xgpon + XPON_XG_US_PROF_VLD);
-	wmb();
+	if (xpon_xg_tx_resync_run_unlocked(p))
+		dev_warn_ratelimited(p->dev,
+			"XG(S)-PON TX late-start resync did not restore TX_SYNC_READY\n");
 
 	p->xg_tx_resyncs++;
 	p->xg_last_tx_resync = now;
@@ -1910,6 +1989,47 @@ static irqreturn_t xpon_irq_thread_fn(int irq, void *data)
 			    p->ploam_state == AIROHA_PLOAM_O5_OPERATION &&
 			    (tx_err & XPON_XG_TX_ERR_LATE_START))
 				xpon_xg_tx_resync_unlocked(p);
+			if (xg_o5_win_active &&
+			    p->ploam_state == AIROHA_PLOAM_O5_OPERATION) {
+				struct xgpon_o5_sample *s;
+				u32 act_st = readl(p->xgpon +
+						   XPON_XG_ACTIVATION_ST) &
+					     XPON_XG_ACTIVATION_ST_MASK;
+
+				if (act_st != XPON_XG_ACT_ST_O5)
+					xg_o5_win_active = false;
+				else if (!xg_o5_win_full &&
+					 xg_o5_win_n >= XPON_O5_WINDOW_SAMPLES)
+					xg_o5_win_full = true;
+				if (xg_o5_win_active) {
+					s = &xg_o5_win[xg_o5_win_wr];
+					s->fifo_avail = readl(p->xgpon +
+					  XPON_XG_PLOAMU_FIFO) &
+					 XPON_PLOAMU_FIFO_AVAIL_MASK;
+					s->tx_ploamu = readl(p->xgpon +
+							     XPON_XG_TX_PLOAMU_CNT);
+					s->ack_ploamu = readl(p->xgpon +
+							      XPON_XG_TX_ACK_PLOAMU_CNT);
+					s->burst = readl(p->xgpon +
+							 XPON_XG_TX_BURST_CNT);
+					s->rx_ploamd = readl(p->xgpon +
+							     XPON_XG_RX_PLOAMD_CNT);
+					s->tx_err = readl(p->xgpon +
+							  XPON_XG_TX_ERR_STS);
+					s->resync = readl(p->xgpon +
+							  XPON_XG_DBG_RESYNC);
+					s->act_st = act_st;
+					s->cap = readl(p->xgpon +
+						       XPON_XG_DBG_CAP_SETTING);
+					s->int_status = readl(p->xgpon +
+							      XPON_XG_INT_STATUS);
+					xg_o5_win_wr =
+						(xg_o5_win_wr + 1) %
+						XPON_O5_WINDOW_SAMPLES;
+					if (!xg_o5_win_full)
+						xg_o5_win_n++;
+				}
+			}
 			if (ev & XPON_INT_PLOAMD_RECV)
 				xpon_xg_handle_ploamd_unlocked(p);
 		}
@@ -2353,6 +2473,25 @@ static netdev_tx_t xpon_netdev_start_xmit(struct sk_buff *skb,
 		goto drop;
 
 	/*
+	 * Data frames ride the canonical hardware slot of their Alloc-ID:
+	 * sibling slots sharing one T-CONT profile all steer to the single
+	 * queue that owns the BWmap grant (hw_ch).  OMCI is pinned to slot 0
+	 * in the branch below.
+	 */
+	if (!is_omci) {
+		u8 hw = READ_ONCE(t->hw_ch);
+
+		if (hw)
+			ch = hw;
+	}
+
+	/* Per-slot TX accounting: frames ride the canonical slot's queue. */
+	spin_lock(&p->mib_lock);
+	p->tcont_stats.tx_packets[ch]++;
+	p->tcont_stats.tx_bytes[ch] += len;
+	spin_unlock(&p->mib_lock);
+
+	/*
 	 * EPON selects LLID by QDMA channel index (SP_TAG must stay 0) and
 	 * requires Ethernet frames (including short PPPoE PADI) padded to 60B.
 	 * GPON / XG(S)-PON carries raw OMCI PDUs (Ethernet 0x88e5 stripped)
@@ -2570,6 +2709,9 @@ static void xpon_rx_cb(struct sk_buff *skb, u32 meta0, u32 meta1, void *ctx)
 {
 	struct airoha_xpon_dev *p = ctx;
 	u32 mode;
+	u16 rx_gem = (u16)((meta0 >> 14) & 0xffffU);
+	bool is_oam = !!(meta0 & BIT(8));
+	u32 slot;
 
 	if (!p || !p->netdev)
 		return;
@@ -2579,18 +2721,40 @@ static void xpon_rx_cb(struct sk_buff *skb, u32 meta0, u32 meta1, void *ctx)
 		   READ_ONCE(p->netdev->stats.rx_bytes) + skb->len);
 
 	/*
+	 * Per-slot RX accounting: OMCI frames land on the OMCC slot; data
+	 * frames are attributed to the valid slot carrying their GEM port.
+	 * Frames without a matching GEM (e.g. EPON LLID steering) only count
+	 * at netdev level.
+	 */
+	mode = READ_ONCE(p->mode);
+	spin_lock(&p->mib_lock);
+	if (is_oam && p->omci_channel < 32 &&
+	    READ_ONCE(p->tconts[p->omci_channel].valid)) {
+		slot = p->omci_channel;
+		p->tcont_stats.rx_packets[slot]++;
+		p->tcont_stats.rx_bytes[slot] += skb->len;
+	} else if (!xpon_mode_is_epon(mode) && rx_gem) {
+		for (slot = 0; slot < 32; slot++) {
+			if (READ_ONCE(p->tconts[slot].valid) &&
+			    READ_ONCE(p->tconts[slot].gem_or_llid) == rx_gem) {
+				p->tcont_stats.rx_packets[slot]++;
+				p->tcont_stats.rx_bytes[slot] += skb->len;
+				break;
+			}
+		}
+	}
+	spin_unlock(&p->mib_lock);
+
+	/*
 	 * In GPON / XG(S)-PON modes, AN7581 QDMA1 delivers raw OMCI PDUs
 	 * without an Ethernet header; airoha_eth ran eth_type_trans() on the
 	 * first 14 bytes before notifying us. Wrap raw OMCI PDUs in a synthetic
 	 * 0x88e5 Ethernet header so airoha-omcid's AF_PACKET socket receives
 	 * them intact. EPON / 10G-EPON frames are never modified.
 	 */
-	mode = READ_ONCE(p->mode);
 	if (mode != AIROHA_PON_OFF && !xpon_mode_is_epon(mode) &&
 	    skb_mac_header_was_set(skb) &&
 	    (skb->data - skb_mac_header(skb)) == ETH_HLEN) {
-		bool is_oam = !!(meta0 & BIT(8));
-		u16 rx_gem = (u16)((meta0 >> 14) & 0xffffU);
 		u16 omcc = READ_ONCE(p->omci_gem_set) ?
 			   READ_ONCE(p->omci_gem) : READ_ONCE(p->onu_id);
 
@@ -3009,14 +3173,8 @@ static int xpon_xg_mbi_soft_reset_unlocked(struct airoha_xpon_dev *p,
 		      (p->mode == AIROHA_PON_XGSPON ? XPON_XG_RSP_TIME_XGSPON :
 						      XPON_XG_RSP_TIME_XGPON);
 		writel(val, p->xgpon + XPON_XG_RSP_TIME);
-		writel(readl(p->xgpon + XPON_XG_O23_O4_PLOAMU_CTRL) &
-		       ~XPON_XG_O23_O4_SW_REPLY,
-		       p->xgpon + XPON_XG_O23_O4_PLOAMU_CTRL);
-		writel(readl(p->xgpon + XPON_XG_DBG_CAP_SETTING) |
-		       XPON_XG_DBG_O52_IDLE_ONLY |
-		       XPON_XG_DBG_HW_US_OMCI_MIC |
-		       XPON_XG_DBG_HW_DS_OMCI_MIC,
-		       p->xgpon + XPON_XG_DBG_CAP_SETTING);
+		xpon_xg_set_ploamu_reply_path_unlocked(p);
+		xpon_xg_program_dbg_caps_unlocked(p);
 		xpon_xg_program_identity_unlocked(p);
 		if (p->onu_id && p->onu_id != XPON_XG_BROADCAST_ONU_ID) {
 			writel((p->onu_id & XPON_XG_ONU_ID_MASK) |
@@ -3686,6 +3844,70 @@ static ssize_t recovery_status_show(struct device *dev,
 	return n;
 }
 
+static ssize_t xgpon_o5_window_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 act_st;
+
+	if (!xpon_mode_is_xg(p->mode))
+		return -ENODEV;
+	if (count < 1 || buf[0] == '\n')
+		return -EINVAL;
+	if (buf[0] == '0') {
+		xg_o5_win_active = false;
+		return count;
+	}
+	if (buf[0] != '1')
+		return -EINVAL;
+
+	mutex_lock(&p->lock);
+	if (!xpon_mode_is_xg(p->mode)) {
+		mutex_unlock(&p->lock);
+		return -ENODEV;
+	}
+	act_st = readl(p->xgpon + XPON_XG_ACTIVATION_ST) &
+		 XPON_XG_ACTIVATION_ST_MASK;
+	if (act_st != XPON_XG_ACT_ST_O5) {
+		mutex_unlock(&p->lock);
+		return -EBUSY;
+	}
+	xg_o5_win_n = 0;
+	xg_o5_win_wr = 0;
+	xg_o5_win_full = false;
+	xg_o5_win_start_ms = jiffies_to_msecs(jiffies);
+	xg_o5_win_active = true;
+	mutex_unlock(&p->lock);
+	return count;
+}
+
+static ssize_t xgpon_o5_window_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct xgpon_o5_sample *s;
+	unsigned int i;
+	ssize_t n = 0;
+
+	if (!xg_o5_win_n)
+		return sysfs_emit(buf,
+				   "inactive (samples=0 start_ms=%u active=%d)\n",
+				   xg_o5_win_start_ms, xg_o5_win_active ? 1 : 0);
+	n += sysfs_emit_at(buf, n,
+			   "fifo_avail tx_ploamu ack_ploamu burst rx_ploamd tx_err resync act_st cap int_status (full=%d)\n",
+			   xg_o5_win_full ? 1 : 0);
+	for (i = 0; i < xg_o5_win_n; i++) {
+		s = &xg_o5_win[(xg_o5_win_wr + XPON_O5_WINDOW_SAMPLES -
+				xg_o5_win_n + i) % XPON_O5_WINDOW_SAMPLES];
+		n += sysfs_emit_at(buf, n,
+				   "%u %u %u %u %u 0x%08x 0x%08x %u 0x%08x 0x%08x\n",
+				   s->fifo_avail, s->tx_ploamu, s->ack_ploamu,
+				   s->burst, s->rx_ploamd, s->tx_err,
+				   s->resync, s->act_st, s->cap, s->int_status);
+	}
+	return n;
+}
+
 static DEVICE_ATTR_WO(omci_msk);
 static DEVICE_ATTR_RO(ploam_state);
 static DEVICE_ATTR_RO(epon_reopen_count);
@@ -3700,6 +3922,7 @@ static DEVICE_ATTR_RO(xgpon_tx_resyncs);
 static DEVICE_ATTR_RO(xgpon_fifo_err_latched);
 static DEVICE_ATTR_RO(tx_timeouts);
 static DEVICE_ATTR_RO(recovery_status);
+static DEVICE_ATTR_RW(xgpon_o5_window);
 
 static struct attribute *xpon_recovery_attrs[] = {
 	&dev_attr_omci_msk.attr,
@@ -3716,6 +3939,7 @@ static struct attribute *xpon_recovery_attrs[] = {
 	&dev_attr_xgpon_fifo_err_latched.attr,
 	&dev_attr_tx_timeouts.attr,
 	&dev_attr_recovery_status.attr,
+	&dev_attr_xgpon_o5_window.attr,
 	NULL,
 };
 
@@ -3743,6 +3967,7 @@ static int xpon_probe(struct platform_device *pdev)
 	mutex_init(&p->reopen_lock);
 	INIT_DELAYED_WORK(&p->recover_work, xpon_recover_work);
 	INIT_DELAYED_WORK(&p->reopen_work, xpon_reopen_work);
+	INIT_DELAYED_WORK(&p->to1_work, xpon_xg_to1_work);
 	atomic_set(&p->reopen_holding, 0);
 	atomic_set(&p->tx_disable_state, 1); /* Laser-safe boot default */
 	atomic_set(&p->frontend_parked, 1);
@@ -3881,6 +4106,7 @@ static void xpon_remove(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&p->recover_work);
 	cancel_delayed_work_sync(&p->reopen_work);
+	cancel_delayed_work_sync(&p->to1_work);
 	led_trigger_unregister_simple(p->led_online);
 	led_trigger_unregister_simple(p->led_reg);
 	led_trigger_unregister_simple(p->led_los);

@@ -52,7 +52,9 @@ pub struct Identity {
     pub manufacturer: Option<String>,
     pub loid: Option<String>,
     pub password: Option<String>,
-    pub reg_id: Option<u32>,
+    /// Numeric registration ID.  Parsed as u64 so 10-digit LOID-shaped
+    /// values (e.g. 5917802079) survive; the netlink attribute is u32-wide.
+    pub reg_id: Option<u64>,
     pub equipment_id: Option<String>,
     /// Generic version fallback used when hardware/software version is unset.
     pub version: Option<String>,
@@ -70,6 +72,9 @@ pub struct Identity {
     pub alcl_hgu: Option<bool>,
     /// Enable verbose OMCI per-frame logging (class/instance/mask/result).
     pub log_verbose: Option<bool>,
+    /// Debug cap on the MIB upload chunk count reported by MIB-UPLOAD
+    /// (0 = unlimited).  Probes OLT-side MIB walk limits during bring-up.
+    pub mib_upload_limit: Option<u16>,
     /// WAN/PON MAC address.
     pub mac: Option<[u8; 6]>,
     /// LAN base MAC address.
@@ -189,9 +194,48 @@ impl Identity {
             .is_some_and(|m| m.eq_ignore_ascii_case("password"))
         {
             "password"
+        } else if self
+            .auth_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("loidpassword"))
+        {
+            "loidpassword"
         } else {
             "loid"
         }
+    }
+
+    /// True when the LOID is presented to the OLT (CTC LOID Auth ME 0xfffa
+    /// and ONU-G attribute 10): 'loid' and 'loidpassword' modes.
+    pub fn loid_auth_enabled(&self) -> bool {
+        self.effective_auth_mode() != "password"
+    }
+
+    /// True when the password string is additionally used as the PLOAM-level
+    /// credential (GPON PLOAM Password / XG(S)-PON Registration-ID):
+    /// 'password' and 'loidpassword' modes.
+    pub fn password_auth_enabled(&self) -> bool {
+        matches!(self.effective_auth_mode(), "password" | "loidpassword")
+    }
+
+    /// Dual-factor 'loidpassword' mode requires both credentials.
+    fn check_dual_auth_fields(&self) -> Result<(), Error> {
+        if self.effective_auth_mode() == "loidpassword" {
+            let has_loid = self
+                .loid
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            let has_password = self
+                .password
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            if !has_loid || !has_password {
+                return Err(Error::InvalidInput(
+                    "auth_mode=loidpassword requires both loid and password".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn effective_onu_type(&self) -> u8 {
@@ -212,6 +256,10 @@ impl Identity {
 
     pub fn verbose_logging(&self) -> bool {
         self.log_verbose.unwrap_or(false)
+    }
+
+    pub fn mib_upload_limit(&self) -> u16 {
+        self.mib_upload_limit.unwrap_or(0)
     }
 
     /// Return the 4-byte OMCI Vendor ID, dynamically following the first 4 bytes
@@ -302,6 +350,9 @@ impl Identity {
         }
         if other.log_verbose.is_some() {
             self.log_verbose = other.log_verbose;
+        }
+        if other.mib_upload_limit.is_some() {
+            self.mib_upload_limit = other.mib_upload_limit;
         }
         if other.mac.is_some() {
             self.mac = other.mac;
@@ -402,16 +453,21 @@ impl Identity {
             } else {
                 unquoted.split('#').next().unwrap_or(unquoted).trim()
             };
-            identity.apply_kv_inner(key, value, is_factory)?;
+            identity.apply_kv_inner(key, value, is_factory, true)?;
         }
+        // Batch consumers (identity files, CLI pairs) apply keys in file or
+        // CLI order; validate the dual-factor pair once after everything
+        // landed so 'auth_mode=loidpassword' may precede loid/password.
+        identity.check_dual_auth_fields()?;
         Ok(identity)
     }
 
     pub fn apply_kv(&mut self, key: &str, value: &str) -> Result<(), Error> {
-        self.apply_kv_inner(key, value, false)
+        self.apply_kv_inner(key, value, false, false)
     }
 
-    fn apply_kv_inner(&mut self, key: &str, value: &str, is_factory: bool) -> Result<(), Error> {
+    fn apply_kv_inner(&mut self, key: &str, value: &str, is_factory: bool,
+                      defer_dual_check: bool) -> Result<(), Error> {
         let normalized = normalize_key(key);
         if should_skip_key(&normalized, is_factory) {
             return Ok(());
@@ -491,18 +547,24 @@ impl Identity {
                     return Err(Error::InvalidInput("LOID exceeds 64 bytes".into()));
                 }
                 self.loid = Some(value.to_string());
+                if !defer_dual_check {
+                    self.check_dual_auth_fields()?;
+                }
             }
             "password" | "loidpassword" | "logicalpassword" | "logicalpasswd" => {
                 if value.len() > 64 {
                     return Err(Error::InvalidInput("password exceeds 64 bytes".into()));
                 }
                 self.password = Some(value.to_string());
+                if !defer_dual_check {
+                    self.check_dual_auth_fields()?;
+                }
             }
             "regid" | "registrationid" | "registerid" => {
                 if value.is_empty() {
                     return Ok(());
                 }
-                self.reg_id = Some(parse_u32(value)?);
+                self.reg_id = Some(parse_u64(value)?);
             }
             "equipmentid" | "equipid" | "boardid" | "productname" => {
                 if value.is_empty() {
@@ -552,12 +614,22 @@ impl Identity {
                     return Ok(());
                 }
                 let lower = value.to_ascii_lowercase();
-                if lower != "loid" && lower != "password" {
-                    return Err(Error::InvalidInput(format!(
-                        "auth_mode must be 'loid' or 'password', got {value:?}"
-                    )));
+                let mode = match lower.as_str() {
+                    "loid" => "loid",
+                    "password" => "password",
+                    "loidpassword" | "loid-and-password" | "loid_and_password" | "loid+password" => {
+                        "loidpassword"
+                    }
+                    _ => {
+                        return Err(Error::InvalidInput(format!(
+                            "auth_mode must be 'loid', 'password' or 'loidpassword', got {value:?}"
+                        )));
+                    }
+                };
+                self.auth_mode = Some(mode.to_string());
+                if !defer_dual_check {
+                    self.check_dual_auth_fields()?;
                 }
-                self.auth_mode = Some(lower);
             }
             "carrier" => {
                 if value.is_empty() {
@@ -634,6 +706,18 @@ impl Identity {
                     return Ok(());
                 }
                 self.log_verbose = Some(parse_bool_value(value)?);
+            }
+            "mibuploadlimit" | "mib_upload_limit" => {
+                if value.is_empty() {
+                    return Ok(());
+                }
+                let v = parse_u32(value)?;
+                if v > u16::MAX as u32 {
+                    return Err(Error::InvalidInput(format!(
+                        "mib_upload_limit must be 0..=65535, got {value:?}"
+                    )));
+                }
+                self.mib_upload_limit = Some(v as u16);
             }
             "mac" | "wanmac" | "ponmac" | "boardmac" | "macaddress" | "basemac" => {
                 if value.is_empty() {
@@ -1050,6 +1134,21 @@ fn parse_u32(value: &str) -> Result<u32, Error> {
         trimmed
             .parse::<u32>()
             .map_err(|_| Error::InvalidInput(format!("invalid u32 {value:?}")))
+    }
+}
+
+fn parse_u64(value: &str) -> Result<u64, Error> {
+    let trimmed = value.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+            .map_err(|_| Error::InvalidInput(format!("invalid u64 {value:?}")))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|_| Error::InvalidInput(format!("invalid u64 {value:?}")))
     }
 }
 
@@ -1592,9 +1691,13 @@ impl<'a> JsonParser<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoardFieldSpec {
+    /// Free-form field kind label from `board.json` (e.g. `pon-sn`, `mac`).
+    pub kind: String,
     pub offset: usize,
     pub size: usize,
     pub encoding: String,
+    /// Optional raw VSSN copy offset tried when the primary field is empty.
+    pub vssn_offset: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1604,23 +1707,62 @@ pub struct BoardTargetFields {
     pub lan_base_mac: Option<BoardFieldSpec>,
 }
 
+/// One `identity.targets.<name>` entry: optional codec hint plus field map.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoardTarget {
+    pub codec: Option<String>,
+    pub fields: BoardTargetFields,
+}
+
+/// One `pon_data.<name>` entry declaring where a target's data lives.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PonDataTarget {
+    /// `"mtd"` or `"ubi"`.
+    pub kind: String,
+    pub size: u64,
+}
+
+/// The machine-adaptive layout consumed from `/etc/board.json`: `pon_data`
+/// declares which NVMEM targets a board actually carries (e.g. `factory` only
+/// for the Gemtek XG-2010G, `ri`+`bosa` for Nokia XG-040G variants), and
+/// `identity.targets` supplies per-target codec and field offsets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoardLayout {
+    pub pon_data: BTreeMap<String, PonDataTarget>,
+    pub targets: BTreeMap<String, BoardTarget>,
+}
+
 fn parse_field_spec(val: &JsonValue) -> Option<BoardFieldSpec> {
     let offset = usize::try_from(val.get("offset")?.as_u64()?).ok()?;
     let size = usize::try_from(val.get("size")?.as_u64()?).ok()?;
     let encoding = val.get("encoding")?.as_str()?.to_string();
-    Some(BoardFieldSpec { offset, size, encoding })
+    let kind = val
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let vssn_offset = val
+        .get("vssn_offset")
+        .and_then(JsonValue::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    Some(BoardFieldSpec {
+        offset,
+        size,
+        encoding,
+        kind,
+        vssn_offset,
+    })
 }
 
-pub fn parse_board_json_target(json_text: &str, target: &str) -> Option<BoardTargetFields> {
-    let root = JsonParser::new(json_text).parse_value()?;
-    let fields = root
-        .get("identity")?
-        .get("targets")?
-        .get(target)?
-        .get("fields")?;
+fn parse_target_fields(val: &JsonValue) -> Option<BoardTargetFields> {
+    let fields = val.get("fields")?;
     let parsed = BoardTargetFields {
         pon_sn: fields.get("pon_sn").and_then(parse_field_spec),
-        pon_mac: fields.get("pon_mac").and_then(parse_field_spec),
+        // Nokia RI labels its WAN MAC `board_mac`; accept both spellings.
+        pon_mac: fields
+            .get("pon_mac")
+            .or_else(|| fields.get("board_mac"))
+            .and_then(parse_field_spec),
         lan_base_mac: fields.get("lan_base_mac").and_then(parse_field_spec),
     };
     if parsed.pon_sn.is_none() && parsed.pon_mac.is_none() && parsed.lan_base_mac.is_none() {
@@ -1630,54 +1772,70 @@ pub fn parse_board_json_target(json_text: &str, target: &str) -> Option<BoardTar
     }
 }
 
+pub fn parse_board_json_target(json_text: &str, target: &str) -> Option<BoardTargetFields> {
+    let root = JsonParser::new(json_text).parse_value()?;
+    let target_val = root
+        .get("identity")?
+        .get("targets")?
+        .get(target)?;
+    parse_target_fields(target_val)
+}
+
+/// Parse the full `pon_data` + `identity.targets` layout from board.json.
+/// Returns `None` only when the JSON itself is malformed; boards without
+/// `pon_data` yield an empty `BoardLayout` so callers can fall back to the
+/// legacy three-cell chain.
+pub fn parse_board_layout(json_text: &str) -> Option<BoardLayout> {
+    let root = JsonParser::new(json_text).parse_value()?;
+    let mut layout = BoardLayout::default();
+    if let Some(JsonValue::Object(entries)) = root.get("pon_data") {
+        for (name, value) in entries {
+            layout.pon_data.insert(
+                name.clone(),
+                PonDataTarget {
+                    kind: value
+                        .get("type")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    size: value.get("size").and_then(JsonValue::as_u64).unwrap_or(0),
+                },
+            );
+        }
+    }
+    if let Some(JsonValue::Object(entries)) = root.get("identity").and_then(|v| v.get("targets")) {
+        for (name, value) in entries {
+            layout.targets.insert(
+                name.clone(),
+                BoardTarget {
+                    codec: value
+                        .get("codec")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string),
+                    fields: parse_target_fields(value).unwrap_or_default(),
+                },
+            );
+        }
+    }
+    Some(layout)
+}
+
 pub fn decode_board_fields(data: &[u8], fields: &BoardTargetFields) -> Identity {
     let mut id = Identity::default();
     if let Some(spec) = &fields.pon_sn {
-        if let Some(raw) = data.get(spec.offset..spec.offset.saturating_add(spec.size)) {
-            match spec.encoding.as_str() {
-                "pon-ascii12" => {
-                    if let Ok(text) = std::str::from_utf8(raw) {
-                        if let Ok((vendor, serial, fsan)) = parse_fsan_value(text) {
-                            if let Some(v) = vendor {
-                                id.vendor_id = Some(v);
-                                id.vendor_name = Some(String::from_utf8_lossy(&v).into_owned());
-                            }
-                            id.serial_number = Some(serial);
-                            id.fsan = fsan;
-                        }
-                    }
-                }
-                "pon-binary8" => {
-                    if raw.len() == 8 && raw.iter().any(|b| *b != 0 && *b != 0xff) {
-                        let mut serial = [0u8; 8];
-                        serial.copy_from_slice(raw);
-                        id.serial_number = Some(serial);
-                        if raw[..4].iter().all(|b| b.is_ascii_graphic()) {
-                            let mut vendor = [0u8; 4];
-                            vendor.copy_from_slice(&raw[..4]);
-                            id.vendor_id = Some(vendor);
-                        }
-                    }
-                }
-                "serial-text" => {
-                    let trimmed = trim_padding_bytes(raw);
-                    if let Ok(text) = std::str::from_utf8(trimmed) {
-                        let text = text.trim();
-                        if !text.is_empty() {
-                            if let Ok((vendor, serial, fsan)) = parse_fsan_value(text) {
-                                if let Some(v) = vendor {
-                                    id.vendor_id = Some(v);
-                                    id.vendor_name = Some(String::from_utf8_lossy(&v).into_owned());
-                                }
-                                id.serial_number = Some(serial);
-                                id.fsan = fsan;
-                            } else {
-                                id.chassis_serial = Some(text.to_string());
-                            }
-                        }
-                    }
-                }
-                _ => {}
+        decode_sn_field(data, spec, &mut id);
+        if id.serial_number.is_none() {
+            // Nokia RI keeps a raw VSSN copy that stays valid when the
+            // display field is blank or corrupted.
+            if let Some(vssn) = spec.vssn_offset {
+                let fallback = BoardFieldSpec {
+                    kind: spec.kind.clone(),
+                    offset: vssn,
+                    size: spec.size,
+                    encoding: spec.encoding.clone(),
+                    vssn_offset: None,
+                };
+                decode_sn_field(data, &fallback, &mut id);
             }
         }
     }
@@ -1692,6 +1850,57 @@ pub fn decode_board_fields(data: &[u8], fields: &BoardTargetFields) -> Identity 
         }
     }
     id
+}
+
+fn decode_sn_field(data: &[u8], spec: &BoardFieldSpec, id: &mut Identity) {
+    let Some(raw) = data.get(spec.offset..spec.offset.saturating_add(spec.size)) else {
+        return;
+    };
+    match spec.encoding.as_str() {
+        "pon-ascii12" => {
+            if let Ok(text) = std::str::from_utf8(raw) {
+                if let Ok((vendor, serial, fsan)) = parse_fsan_value(text) {
+                    if let Some(v) = vendor {
+                        id.vendor_id = Some(v);
+                        id.vendor_name = Some(String::from_utf8_lossy(&v).into_owned());
+                    }
+                    id.serial_number = Some(serial);
+                    id.fsan = fsan;
+                }
+            }
+        }
+        "pon-binary8" => {
+            if raw.len() == 8 && raw.iter().any(|b| *b != 0 && *b != 0xff) {
+                let mut serial = [0u8; 8];
+                serial.copy_from_slice(raw);
+                id.serial_number = Some(serial);
+                if raw[..4].iter().all(|b| b.is_ascii_graphic()) {
+                    let mut vendor = [0u8; 4];
+                    vendor.copy_from_slice(&raw[..4]);
+                    id.vendor_id = Some(vendor);
+                }
+            }
+        }
+        "serial-text" => {
+            let trimmed = trim_padding_bytes(raw);
+            if let Ok(text) = std::str::from_utf8(trimmed) {
+                let text = text.trim();
+                if !text.is_empty() {
+                    if let Ok((vendor, serial, fsan)) = parse_fsan_value(text) {
+                        if let Some(v) = vendor {
+                            id.vendor_id = Some(v);
+                            id.vendor_name = Some(String::from_utf8_lossy(&v).into_owned());
+                        }
+                        id.serial_number = Some(serial);
+                        id.fsan = fsan;
+                    } else {
+                        id.chassis_serial = Some(text.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn decode_mac_field(data: &[u8], spec: &BoardFieldSpec) -> Option<[u8; 6]> {
@@ -1900,36 +2109,63 @@ fn read_board_json(path: Option<&Path>) -> Option<String> {
 }
 
 impl Identity {
-    /// Read `bosa`, `ri`, `factory` (with optional `/etc/board.json` field
-    /// offsets), then apply an optional runtime override file.  A missing cell
-    /// is not an error; a malformed explicit override is.
+    /// Read identity data for the board declared in `/etc/board.json`.
+    ///
+    /// When the board.json carries a `pon_data` section, parsing is adaptive:
+    /// each declared target (e.g. `factory` for the Gemtek XG-2010G, `ri` +
+    /// `bosa` for Nokia XG-040G variants) is read from its NVMEM cell, decoded
+    /// with the per-target `identity.targets` field map (plus the `ri`
+    /// heuristic and the `nokia-ri-v1` codec fallback), and merged in order.
+    /// Without `pon_data` the legacy chain reads `bosa`, `ri` and `factory`
+    /// unconditionally.  An optional runtime override file is applied last; a
+    /// missing cell is not an error, a malformed explicit override is.
     pub fn load(paths: &NvmemPaths) -> Result<Self, Error> {
         let mut identity = Identity::default();
         let board_json_text = read_board_json(paths.board_json.as_deref());
-        if let Some(data) = read_cell(&paths.bosa)? {
-            let from_bosa = Identity::from_cell("bosa", &data)?;
-            identity.merge_from(&from_bosa);
-        }
-        if let Some(data) = read_cell(&paths.ri)? {
-            let mut from_ri = Identity::from_cell("ri", &data)?;
-            if let Some(text) = board_json_text.as_deref() {
-                if let Some(fields) = parse_board_json_target(text, "ri") {
-                    let from_board = decode_board_fields(&data, &fields);
-                    from_ri.merge_missing_from(&from_board);
+        let layout = board_json_text
+            .as_deref()
+            .and_then(parse_board_layout)
+            .filter(|layout| !layout.pon_data.is_empty());
+
+        match layout {
+            Some(layout) => {
+                // BTreeMap iterates targets alphabetically (bosa < factory <
+                // ri), which matches the read order the legacy chain uses.
+                for name in layout.pon_data.keys() {
+                    let cell_path = cell_path_for(name, paths);
+                    if let Some(data) = read_cell(&cell_path)? {
+                        let from = decode_target_identity(name, &data, &layout, &cell_path);
+                        identity.merge_from(&from);
+                    }
                 }
             }
-            identity.merge_from(&from_ri);
-        }
-        if let Some(data) = read_cell(&paths.factory)? {
-            let mut from_factory = Identity::from_cell("factory", &data)?;
-            if let Some(text) = board_json_text.as_deref() {
-                if let Some(fields) = parse_board_json_target(text, "factory") {
-                    let from_board = decode_board_fields(&data, &fields);
-                    from_factory.merge_missing_from(&from_board);
+            None => {
+                if let Some(data) = read_cell(&paths.bosa)? {
+                    let from_bosa = Identity::from_cell("bosa", &data)?;
+                    identity.merge_from(&from_bosa);
+                }
+                if let Some(data) = read_cell(&paths.ri)? {
+                    let mut from_ri = Identity::from_cell("ri", &data)?;
+                    if let Some(text) = board_json_text.as_deref() {
+                        if let Some(fields) = parse_board_json_target(text, "ri") {
+                            let from_board = decode_board_fields(&data, &fields);
+                            from_ri.merge_missing_from(&from_board);
+                        }
+                    }
+                    identity.merge_from(&from_ri);
+                }
+                if let Some(data) = read_cell(&paths.factory)? {
+                    let mut from_factory = Identity::from_cell("factory", &data)?;
+                    if let Some(text) = board_json_text.as_deref() {
+                        if let Some(fields) = parse_board_json_target(text, "factory") {
+                            let from_board = decode_board_fields(&data, &fields);
+                            from_factory.merge_missing_from(&from_board);
+                        }
+                    }
+                    from_factory.factory_source = Some(paths.factory.display().to_string());
+                    identity.merge_from(&from_factory);
                 }
             }
-            from_factory.factory_source = Some(paths.factory.display().to_string());
-            identity.merge_from(&from_factory);
         }
         if let Some(path) = &paths.override_file {
             let mut file = File::open(path).map_err(|err| {
@@ -1950,15 +2186,52 @@ impl Identity {
     }
 
     /// Apply explicit CLI key/value pairs last, giving them highest precedence.
+    /// The dual-factor check is deferred until every pair has been applied.
     pub fn apply_pairs(&mut self, pairs: &[(String, String)]) -> Result<(), Error> {
         for (key, value) in pairs {
-            self.apply_kv(key, value)?;
+            self.apply_kv_inner(key, value, false, true)?;
             if !value.trim().is_empty() {
                 self.override_active = true;
             }
         }
-        Ok(())
+        self.check_dual_auth_fields()
     }
+}
+
+/// Resolve the NVMEM path for a `pon_data` target name: the three standard
+/// cells reuse the discovered paths, anything else is located by name.
+fn cell_path_for(name: &str, paths: &NvmemPaths) -> PathBuf {
+    match name {
+        "ri" => paths.ri.clone(),
+        "factory" => paths.factory.clone(),
+        "bosa" => paths.bosa.clone(),
+        other => find_cell(other),
+    }
+}
+
+/// Decode one `pon_data` target: cell heuristic first, then the board.json
+/// field map (merge-missing), then the codec-specific fallback, and finally
+/// the factory source bookkeeping.
+fn decode_target_identity(
+    name: &str,
+    data: &[u8],
+    layout: &BoardLayout,
+    cell_path: &Path,
+) -> Identity {
+    let mut from = Identity::from_cell(name, data).unwrap_or_default();
+    if let Some(target) = layout.targets.get(name) {
+        let from_board = decode_board_fields(data, &target.fields);
+        from.merge_missing_from(&from_board);
+        if target.codec.as_deref() == Some("nokia-ri-v1") && from.serial_number.is_none() {
+            if let Some(parsed) = parse_nokia_ri(data) {
+                from.merge_missing_from(&parsed);
+            }
+        }
+    }
+    if name == "factory" {
+        from.factory_source = Some(cell_path.display().to_string());
+    }
+    from
 }
 
 #[cfg(test)]
@@ -1976,6 +2249,79 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn auth_mode_loidpassword_dual_factor() {
+        for value in [
+            "loidpassword",
+            "LOID-And-Password",
+            "loid_and_password",
+            "loid+password",
+        ] {
+            let mut id = Identity::default();
+            id.apply_kv("loid", "user@isp").unwrap();
+            id.apply_kv("password", "secret").unwrap();
+            id.apply_kv("auth_mode", value).unwrap();
+            assert_eq!(id.effective_auth_mode(), "loidpassword");
+            assert!(id.loid_auth_enabled());
+            assert!(id.password_auth_enabled());
+        }
+
+        // Dual mode requires both credentials regardless of assignment order.
+        let mut id = Identity::default();
+        id.apply_kv("password", "secret").unwrap();
+        let err = id.apply_kv("auth_mode", "loidpassword").unwrap_err();
+        assert!(err.to_string().contains("loidpassword"));
+        id.apply_kv("loid", "user@isp").unwrap(); // completes the pair
+        assert_eq!(id.effective_auth_mode(), "loidpassword");
+
+        let mut id = Identity::default();
+        id.apply_kv("loid", "user@isp").unwrap();
+        id.apply_kv("auth_mode", "loidpassword").unwrap_err();
+        id.apply_kv("password", "secret").unwrap();
+
+        let mut id = Identity::default();
+        id.apply_kv("auth_mode", "nonsense").unwrap_err();
+
+        // 'password' mode stays PLOAM-level only.
+        let mut id = Identity::default();
+        id.apply_kv("auth_mode", "password").unwrap();
+        assert_eq!(id.effective_auth_mode(), "password");
+        assert!(!id.loid_auth_enabled());
+        assert!(id.password_auth_enabled());
+    }
+
+    #[test]
+    fn auth_mode_loidpassword_batch_order_independent() {
+        // Batch consumers (identity override files, CLI pairs) apply keys in
+        // file/CLI order; the dual-factor check runs once after everything
+        // landed, so auth_mode may precede loid/password (the runtime
+        // identity file written by airoha-omcid.init does exactly that).
+        let id = Identity::from_text(concat!(
+            "auth_mode=loidpassword\n",
+            "loid=user@isp\n",
+            "loid_password=SECRET123\n",
+        ))
+        .unwrap();
+        assert_eq!(id.effective_auth_mode(), "loidpassword");
+        assert_eq!(id.loid.as_deref(), Some("user@isp"));
+        assert_eq!(id.password.as_deref(), Some("SECRET123"));
+
+        let mut id2 = Identity::default();
+        id2.apply_pairs(&[
+            ("auth_mode".to_string(), "loidpassword".to_string()),
+            ("loid".to_string(), "user@isp".to_string()),
+            ("loid_password".to_string(), "SECRET123".to_string()),
+        ])
+        .unwrap();
+        assert_eq!(id2.effective_auth_mode(), "loidpassword");
+        assert_eq!(id2.password.as_deref(), Some("SECRET123"));
+
+        // A genuinely incomplete batch still fails once, at the end.
+        let err = Identity::from_text("auth_mode=loidpassword\nloid=user@isp\n")
+            .unwrap_err();
+        assert!(err.to_string().contains("loidpassword"));
     }
 
     #[test]
@@ -2184,5 +2530,152 @@ mod tests {
         assert_eq!(written.reg_id, Some(7));
         assert_eq!(written.omcc_version, Some(0xb0));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const NOKIA_BOARD_JSON: &str = r#"{
+        "pon_data": {
+            "bosa": { "type": "ubi", "size": 262144, "parent": "ubi" },
+            "ri": { "type": "ubi", "size": 262144, "parent": "ubi" }
+        },
+        "identity": {
+            "targets": {
+                "ri": {
+                    "codec": "nokia-ri-v1",
+                    "fields": {
+                        "pon_sn": { "kind": "pon-sn", "offset": 26, "size": 12, "encoding": "pon-ascii12", "vssn_offset": 88 },
+                        "board_mac": { "kind": "mac", "offset": 62, "size": 6, "encoding": "mac-binary6" }
+                    }
+                }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn adaptive_layout_reads_nokia_ri_and_bosa() {
+        let dir = temp_dir("nokia-layout");
+        let board_json = dir.join("board.json");
+        fs::write(&board_json, NOKIA_BOARD_JSON).unwrap();
+
+        let mut ri = vec![0u8; 256];
+        ri[26..38].copy_from_slice(b"ALCL12345678");
+        ri[62..68].copy_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        ri[88..100].copy_from_slice(b"ALCL12345678");
+        let ri_path = dir.join("ri");
+        fs::write(&ri_path, &ri).unwrap();
+        let bosa_path = dir.join("bosa");
+        fs::write(&bosa_path, b"\0UX3363 cal\0").unwrap();
+
+        let paths = NvmemPaths {
+            ri: ri_path,
+            factory: dir.join("missing-factory"),
+            bosa: bosa_path,
+            override_file: None,
+            board_json: Some(board_json),
+        };
+        let id = Identity::load(&paths).unwrap();
+        assert_eq!(id.vendor_id.unwrap(), *b"ALCL");
+        assert_eq!(id.serial_number.unwrap(), *b"12345678");
+        assert_eq!(id.mac.unwrap(), [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        assert_eq!(id.bosa_vendor.as_deref(), Some("UX3363"));
+        // The missing factory cell must not error and must not clear results.
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adaptive_layout_ri_vssn_fallback_and_blank_display_field() {
+        let dir = temp_dir("nokia-vssn");
+        let board_json = dir.join("board.json");
+        fs::write(&board_json, NOKIA_BOARD_JSON).unwrap();
+
+        // Display field blank, raw VSSN copy at 88 still valid.
+        let mut ri = vec![0u8; 256];
+        ri[88..100].copy_from_slice(b"ALCL87654321");
+        let ri_path = dir.join("ri");
+        fs::write(&ri_path, &ri).unwrap();
+        let bosa_path = dir.join("bosa");
+        fs::write(&bosa_path, b"no vendor here").unwrap();
+
+        let paths = NvmemPaths {
+            ri: ri_path,
+            factory: dir.join("missing-factory"),
+            bosa: bosa_path,
+            override_file: None,
+            board_json: Some(board_json),
+        };
+        let id = Identity::load(&paths).unwrap();
+        assert_eq!(id.serial_number.unwrap(), *b"87654321");
+        assert_eq!(id.vendor_id.unwrap(), *b"ALCL");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adaptive_layout_2010g_reads_factory_only() {
+        let dir = temp_dir("xg2010g-layout");
+        let board_json = dir.join("board.json");
+        fs::write(
+            &board_json,
+            r#"{
+                "pon_data": {
+                    "factory": { "type": "ubi", "size": 2097152, "parent": "ubi" }
+                },
+                "identity": {
+                    "targets": {
+                        "factory": {
+                            "fields": {
+                                "pon_sn": { "kind": "pon-sn", "offset": 210, "size": 12, "encoding": "pon-ascii12" },
+                                "pon_mac": { "kind": "mac", "offset": 108, "size": 17, "encoding": "mac-colon17" },
+                                "lan_base_mac": { "kind": "mac", "offset": 134, "size": 17, "encoding": "mac-colon17" }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut factory = vec![0xffu8; 512];
+        factory[108..125].copy_from_slice(b"1C:E5:04:06:55:E7");
+        factory[134..151].copy_from_slice(b"00:58:28:B8:5C:DC");
+        factory[210..222].copy_from_slice(b"AXON10502603");
+        let factory_path = dir.join("factory");
+        fs::write(&factory_path, &factory).unwrap();
+
+        let paths = NvmemPaths {
+            ri: dir.join("missing-ri"),
+            factory: factory_path.clone(),
+            bosa: dir.join("missing-bosa"),
+            override_file: None,
+            board_json: Some(board_json),
+        };
+        let id = Identity::load(&paths).unwrap();
+        assert_eq!(id.vendor_id.unwrap(), *b"AXON");
+        assert_eq!(id.serial_hex(), "41584f4e10502603");
+        assert_eq!(id.wan_mac_string(), "1c:e5:04:06:55:e7");
+        assert_eq!(id.lan_base_mac_string(), "00:58:28:b8:5c:dc");
+        assert_eq!(
+            id.factory_source.as_deref(),
+            Some(factory_path.display().to_string().as_str())
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn board_layout_parses_pon_data_and_target_codec() {
+        let layout = parse_board_layout(NOKIA_BOARD_JSON).unwrap();
+        assert_eq!(layout.pon_data.len(), 2);
+        assert_eq!(layout.pon_data["bosa"].kind, "ubi");
+        assert_eq!(layout.pon_data["ri"].size, 262144);
+        let ri = &layout.targets["ri"];
+        assert_eq!(ri.codec.as_deref(), Some("nokia-ri-v1"));
+        let sn = ri.fields.pon_sn.as_ref().unwrap();
+        assert_eq!(sn.kind, "pon-sn");
+        assert_eq!(sn.vssn_offset, Some(88));
+        // board_mac alias lands in pon_mac.
+        assert!(ri.fields.pon_mac.is_some());
+
+        // board.json without pon_data yields an empty layout (legacy chain).
+        let plain = r#"{ "identity": { "targets": { "factory": { "fields": {} } } } }"#;
+        let layout = parse_board_layout(plain).unwrap();
+        assert!(layout.pon_data.is_empty());
     }
 }

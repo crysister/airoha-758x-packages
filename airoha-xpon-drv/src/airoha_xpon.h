@@ -34,6 +34,15 @@ struct airoha_xpon_tcont {
 	u8 default_qid;
 	u8 pbit_override;
 	u16 ani_tpid;
+	/*
+	 * Canonical hardware T-CONT slot carrying this slot's Alloc-ID.
+	 * The T-CONT table resolves BWmap grants by Alloc-ID, so sibling
+	 * slots sharing one Alloc-ID (a T-CONT profile with several GEM
+	 * ports) must all transmit through the single lowest-indexed slot
+	 * that owns the hardware entry.  Equal to the slot index for
+	 * canonical slots, EPON slots and Alloc-ID-less entries.
+	 */
+	u8 hw_ch;
 };
 
 /* Normalized p->ploam_state values:
@@ -77,6 +86,19 @@ struct airoha_xpon_hw_mib {
 	u32 prev_rx_multicast;
 };
 
+/*
+ * Per-T-CONT-slot software counters.  TX is accounted at the QDMA handoff
+ * on the canonical hardware slot the frame rides (hw_ch), matching the BWmap
+ * grant resolution; RX is accounted per GEM port from the RX callback meta.
+ * Guarded by p->mib_lock, the same lock the FE MIB accumulators use.
+ */
+struct airoha_xpon_tcont_stats {
+	u64 tx_packets[32];
+	u64 tx_bytes[32];
+	u64 rx_packets[32];
+	u64 rx_bytes[32];
+};
+
 struct airoha_xpon_dev {
 	struct device *dev;
 	struct net_device *netdev;
@@ -90,6 +112,7 @@ struct airoha_xpon_dev {
 	struct mutex lock;
 	spinlock_t mib_lock;
 	struct airoha_xpon_hw_mib hw_mib;
+	struct airoha_xpon_tcont_stats tcont_stats;
 	enum airoha_pon_mode mode;
 	u32 line_state;
 	u32 ploam_state;
@@ -112,6 +135,7 @@ struct airoha_xpon_dev {
 	struct led_trigger *led_los;
 	struct delayed_work recover_work;
 	struct delayed_work reopen_work;
+	struct delayed_work to1_work;	/* G.987.3 TO1: O4 -> O2/O3 timeout */
 	struct mutex reopen_lock;	/* never held while holding p->lock */
 	atomic_t reopen_holding;
 	atomic_t tx_disable_state;	/* 1 = laser TX disabled (safe default) */
@@ -165,6 +189,8 @@ struct airoha_xpon_dev {
 	u32 xg_pon_tag1;
 	bool xg_profile_ready;
 	bool xg_keys_ready;
+	bool xg_tx_armed;	/* upstream burst gate open for this epoch */
+	unsigned long xg_tx_arm_jiffies;	/* when the gate was armed */
 	u8 xg_key_state;		/* 0=idle, 1=wait_confirm, 2=active */
 	u8 xg_pending_key_idx;		/* 1 or 2 */
 	u8 xg_active_key_idx;		/* 1 or 2 */
@@ -179,6 +205,8 @@ struct airoha_xpon_dev {
 	u64 xg_reg_sent_cnt;
 	u64 xg_key_ctrl_cnt;
 	u64 xg_key_rpt_cnt;
+	u32 xg_rt_retrans;	/* O5 Ranging_Time retransmits this epoch */
+	u8 xg_rt_ctrl;		/* last Ranging_Time control byte */
 	/* XG(S)-PON O5 RX MBI overrun storm & wedge monitor */
 	u64 xg_mbi_overruns;
 	u64 xg_mbi_window_base;
@@ -268,9 +296,15 @@ struct airoha_xpon_auth_snapshot {
 
 struct airoha_xpon_tcont_snapshot {
 	u32 channel;
+	u32 alloc_id;
 	u32 gem_or_llid;
 	u32 outer_vid;
 	u8 valid;
+	u8 hw_ch;	/* canonical hardware slot this entry's TX rides */
+	u64 tx_packets;	/* per-slot TX counters (canonical-queued traffic) */
+	u64 tx_bytes;
+	u64 rx_packets;	/* per-slot RX counters, attributed by GEM port */
+	u64 rx_bytes;
 };
 
 struct airoha_xpon_stats_snapshot {
@@ -297,7 +331,7 @@ int xpon_bosa_telemetry_01uw(struct airoha_xpon_dev *p,
 			     u32 *tx_power_01uw, u32 *rx_power_01uw);
 int xpon_bosa_set_tx_disable(struct airoha_xpon_dev *p, bool disable);
 int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
-		    u16 gem_or_llid, u16 outer_vid, bool valid);
+		    u16 gem_or_llid, u16 outer_vid, u8 pbit, bool valid);
 int xpon_omci_gem_set(struct airoha_xpon_dev *p, u16 gem);
 
 /* xpon_tcont.c -- all *_unlocked helpers expect p->lock to be held. */
@@ -321,12 +355,18 @@ int xpon_gem_tbl_init_unlocked(struct airoha_xpon_dev *p);
 /* xpon_xgpon.c -- clean-room XG-PON / XGS-PON activation, PLOAM & crypto. */
 void xpon_xg_set_onu_state_unlocked(struct airoha_xpon_dev *p, u32 hw_state);
 void xpon_xg_program_identity_unlocked(struct airoha_xpon_dev *p);
+void xpon_xg_program_identity_rederive_unlocked(struct airoha_xpon_dev *p);
 void xpon_xg_reset_data_keys_unlocked(struct airoha_xpon_dev *p);
 int xpon_xg_program_activation_keys_unlocked(struct airoha_xpon_dev *p);
 int xpon_xg_install_omci_msk_unlocked(struct airoha_xpon_dev *p,
 				      const u8 key[16]);
 void xpon_xg_mac_init_unlocked(struct airoha_xpon_dev *p, u32 mode);
+void xpon_xg_set_ploamu_reply_path_unlocked(struct airoha_xpon_dev *p);
+void xpon_xg_program_dbg_caps_unlocked(struct airoha_xpon_dev *p);
+void xpon_xg_frontend_tx_unlocked(struct airoha_xpon_dev *p, bool enable);
 void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p);
+int xpon_xg_tx_resync_run_unlocked(struct airoha_xpon_dev *p);
+void xpon_xg_to1_work(struct work_struct *work);
 
 /* xpon_netlink.c */
 int xpon_netlink_register(void);

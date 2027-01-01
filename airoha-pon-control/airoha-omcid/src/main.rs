@@ -205,6 +205,7 @@ fn identity_pairs_from(args: &ParsedArgs) -> Result<Vec<(String, String)>, Error
         ("--alloc-id-timeout", "alloc_id_timeout"),
         ("--alcl-hgu", "alcl_hgu"),
         ("--log-verbose", "log_verbose"),
+        ("--mib-upload-limit", "mib_upload_limit"),
         ("--reg-id", "reg_id"),
         ("--equipment-id", "equipment_id"),
         ("--operator-id", "operator_id"),
